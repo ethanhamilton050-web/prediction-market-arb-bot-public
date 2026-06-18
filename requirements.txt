@@ -1,0 +1,21 @@
+# Prediction Market Arb Bot — v1 deps.
+# Async stack per research/next-steps.md "Tooling stack — locked 2026-05-28".
+
+httpx>=0.27.0          # async HTTP for Kalshi REST + Discord webhook (legacy alerter)
+websockets>=12.0       # async WS for orderbook_delta / ticker / fill streams
+cryptography>=42.0.0   # RSA-PSS-SHA256 (Kalshi) AND Ed25519 (Polymarket) — one lib, both
+python-dotenv>=1.0.0   # .env loading
+flask>=3.0.0           # dashboard
+
+# v1 second venue (ForecastEx via IBKR TWS/Gateway socket protocol)
+# ib_insync abandoned after author Ewald de Wit's death (early 2024). Community fork
+# `ib_async` (org: ib-api-reloaded) is the actively-maintained drop-in successor.
+ib_async>=2.0.0
+
+# Discord bidirectional bot (replaces webhook-only outbound for the approval layer)
+discord.py>=2.3.0
+
+# dev / test
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+ruff>=0.4.0

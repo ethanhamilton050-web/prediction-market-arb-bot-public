@@ -1,0 +1,74 @@
+# ---- Secrets / credentials (NEVER commit) ----
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+
+# ---- Local Claude Code settings ----
+.claude/settings.local.json
+
+# ---- Data / generated runtime artifacts ----
+data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.tox/
+
+# ---- OS / editor junk ----
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+# ---- public-release safety (added during scrub) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+data/
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.claude/
+# input/output may hold real member or personal data
+input/*
+!input/README.md
+output/*
+!output/.gitkeep
+!output/.gitignore
+# job-search personal profile (keep the sample profile.json, ignore a real one)
+profile.local.json
