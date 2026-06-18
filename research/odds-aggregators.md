@@ -30,7 +30,7 @@ Head-to-head, US-focused, arb-bot lens. Sportsbooks don't expose public APIs, so
 
 **Polymarket / Kalshi ingestion:** **SportsGameOdds** is the only aggregator surfaced that natively pulls Polymarket and Kalshi data on higher tiers. For a prediction-market-arb bot this is meaningful — one schema, both sides.
 
-**Pinnacle access:** Pinnacle shut down their public API July 23 2025 — must apply via api@pinnacle.com. The only sane path now is via aggregators. Pinnacle appears in The Odds API, SportsGameOdds, OpticOdds, OddsJam, OddsBlaze, Unabated, OddsPapi, and SharpAPI Sharp tier ($399).
+**Pinnacle access:** Pinnacle shut down their public API July 23 2025 — must apply via their API support address (see provider docs). The only sane path now is via aggregators. Pinnacle appears in The Odds API, SportsGameOdds, OpticOdds, OddsJam, OddsBlaze, Unabated, OddsPapi, and SharpAPI Sharp tier ($399).
 
 **Latency reality:**
 - The Odds API: REST-only with ~60s effective freshness — disqualifying for live arb.
