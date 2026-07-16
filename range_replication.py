@@ -83,11 +83,6 @@ class Bucket:
             return False
         return True
 
-    def label(self) -> str:
-        lo = "-inf" if self.lower is None else f"{self.lower:g}"
-        hi = "+inf" if self.upper is None else f"{self.upper:g}"
-        return f"[{lo}, {hi}]"
-
 
 @dataclass
 class ReplicatedArb:
@@ -100,7 +95,8 @@ class ReplicatedArb:
     cost: float                  # total cost to buy one guaranteed-$1 set
     gross_edge: float            # 1 - cost
     net_edge: float              # after fees
-    contracts: float = 1.0
+    contracts: float = 1.0       # sets to actually take (stake- and depth-capped)
+    max_contracts: float = 1.0   # depth ceiling (50% of thinnest leg)
 
 
 def _find(ladder: list[LadderLeg], strike: float, right: str,
@@ -138,7 +134,8 @@ def replicate_complement(ladder: list[LadderLeg], bucket: Bucket) -> list[Ladder
 
 def build_replicated_arb(*, canonical_event: str, kalshi_market_id: str,
                          kalshi_yes_price: float, ladder: list[LadderLeg],
-                         bucket: Bucket) -> ReplicatedArb | None:
+                         bucket: Bucket, kalshi_size: float | None = None,
+                         total_stake: float | None = None) -> ReplicatedArb | None:
     """Construct the 3-leg replicated arb for a Kalshi bucket-YES vs a ForecastEx ladder.
 
     Returns None if there's no positive gross edge (cost >= $1). Raises ValueError if
@@ -150,32 +147,29 @@ def build_replicated_arb(*, canonical_event: str, kalshi_market_id: str,
     if gross_edge <= 0:
         return None
 
-    # Fees: Kalshi charges per side; ForecastEx is 0. One contract of each leg.
-    fee_legs = [{"platform": "kalshi", "contracts": 1.0, "price": kalshi_yes_price}]
-    fee_legs += [{"platform": "forecastex", "contracts": 1.0, "price": leg.price} for leg in fx_legs]
-    net = fees.net_edge(fee_legs, cost, 1.0)  # guaranteed $1 payout per set
+    # Size like build_complete_set_arb: a "set" is one contract of EVERY leg, so the whole
+    # set is bounded by the THINNEST leg's depth (never take >50%); unknown depth falls back
+    # to a stake-derived cap. Fees are then computed at the ACTUAL contract count, not at a
+    # hardcoded 1 — the old behaviour pinned every replicated-range arb to a single ~$0.90
+    # contract regardless of MAX_STAKE_USD or book depth.
+    stake = config.MAX_STAKE_USD if total_stake is None else total_stake
+    sizes = [leg.size for leg in fx_legs if leg.size]
+    if kalshi_size:
+        sizes.append(kalshi_size)
+    max_contracts = (0.5 * min(sizes)) if sizes else (stake / cost if cost > 0 else 0.0)
+    want = min(max_contracts, stake / cost) if cost > 0 else 0.0
+    want = max(want, 0.0)
+
+    fee_legs = [{"platform": "kalshi", "contracts": want, "price": kalshi_yes_price}]
+    fee_legs += [{"platform": "forecastex", "contracts": want, "price": leg.price} for leg in fx_legs]
+    actual_stake = want * cost
+    net = fees.net_edge(fee_legs, actual_stake or cost, want or 1.0)  # $1 payout per set
 
     return ReplicatedArb(
         canonical_event=canonical_event, bucket=bucket,
         kalshi_market_id=kalshi_market_id, kalshi_price=kalshi_yes_price,
         forecastex_legs=fx_legs, cost=cost, gross_edge=gross_edge, net_edge=net,
+        contracts=want, max_contracts=max_contracts,
     )
 
 
-def meets_floor(arb: ReplicatedArb) -> bool:
-    """Net edge clears the single-bucket floor (range pairs are always single-bucket)."""
-    return arb.net_edge >= config.min_edge_for_bucket("single_bucket")
-
-
-def parse_ladder(raw: list[dict]) -> list[LadderLeg]:
-    """Build a ladder from plain dicts (e.g. from forecastex_api quotes or a record).
-
-    Each dict: {strike, right ('C'|'P'|'above'|'below'), price, size?}.
-    """
-    out: list[LadderLeg] = []
-    for d in raw:
-        right = str(d["right"]).upper()
-        right = ABOVE if right in ("C", "ABOVE", "YES") else BELOW
-        out.append(LadderLeg(strike=float(d["strike"]), right=right,
-                             price=float(d["price"]), size=d.get("size")))
-    return out

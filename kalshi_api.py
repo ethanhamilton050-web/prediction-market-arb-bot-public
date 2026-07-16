@@ -7,8 +7,10 @@ research/kalshi-api-spec.md is the source of truth. Key points implemented here:
         KALSHI-ACCESS-TIMESTAMP  = ms since epoch
         KALSHI-ACCESS-SIGNATURE  = base64(RSA-PSS-SHA256(timestamp + METHOD + path))
     The path is signed WITHOUT query params.
-  - Rate limiting: client-side token bucket, because 429 carries no Retry-After.
-    Most ops cost 10 tokens; Basic tier = 200 read / 100 write tok/s.
+  - Rate limiting: a client-side token bucket avoids SELF-inflicted 429s (most ops
+    cost 10 tokens; Basic tier = 200 read / 100 write tok/s). Kalshi's limit is shared
+    across processes, so _request ALSO does a bounded exponential backoff-retry on 429
+    (which carries no Retry-After) for the bursts one process's bucket can't see.
   - WS: orderbook_delta / ticker / fill channels. Server pings every 10s; the
     `websockets` lib answers pongs automatically. Track `seq` for gaps.
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import random
 import time
 from urllib.parse import urlsplit
 
@@ -78,26 +81,37 @@ class TokenBucket:
         self._lock = asyncio.Lock()
 
     async def take(self, cost: float) -> None:
-        async with self._lock:
-            while True:
+        while True:
+            async with self._lock:
                 now = time.monotonic()
                 self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
                 self.updated = now
                 if self.tokens >= cost:
                     self.tokens -= cost
                     return
-                deficit = cost - self.tokens
-                await asyncio.sleep(deficit / self.rate)
-
-    def available(self) -> float:
-        now = time.monotonic()
-        return min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+                wait = (cost - self.tokens) / self.rate
+            # Sleep OUTSIDE the lock so concurrent callers aren't fully serialized behind the
+            # one waiting for tokens (which collapsed throughput to one request in flight). The
+            # loop re-acquires and re-checks, so the bucket stays correct. (R28)
+            await asyncio.sleep(wait)
 
 
 # Basic-tier defaults; bump if the account is on a higher tier.
-READ_RATE, READ_BURST = 200.0, 200.0
+# ponytail: burst capped low so a single pass can't stampede Kalshi. The 200 burst let
+# ~20 requests fire at once (complete_set + ingest together), tripping 429s; the sustained
+# rate is unchanged. Raise READ_BURST if a pass feels slow or the account is on a higher tier.
+READ_RATE, READ_BURST = 200.0, 30.0
 WRITE_RATE, WRITE_BURST = 100.0, 100.0
 OP_COST = 10.0
+
+# 429 backoff-retry (R53). The token bucket stops one client from self-inflicting a 429, but
+# Kalshi's limit is SHARED across processes/clients — a second reader or a cold-start burst
+# still 429s, which silently truncates a discovery enumeration (observed: 97 watch sets -> 2).
+# 429 carries no Retry-After, so back off exponentially (capped) and retry a bounded number of
+# times before surfacing the error to the caller (which logs it and degrades on a partial pull).
+RETRY_429_MAX = 3          # retries AFTER the first attempt -> 4 tries total; 429 only
+RETRY_429_BASE = 0.5       # seconds: 0.5, 1.0, 2.0 ...
+RETRY_429_CAP = 2.0
 
 
 class KalshiClient:
@@ -133,16 +147,29 @@ class KalshiClient:
     async def _request(self, method: str, endpoint: str, *, write: bool = False,
                        params: dict | None = None, json_body: dict | None = None) -> dict:
         bucket = self.write_bucket if write else self.read_bucket
-        await bucket.take(OP_COST)
         sign_path = self._path(endpoint)
-        headers = auth_headers(self.private_key, self.key_id, method, sign_path)
-        headers["Content-Type"] = "application/json"
         assert self._client is not None, "use KalshiClient as an async context manager"
-        resp = await self._client.request(
-            method, endpoint, params=params, json=json_body, headers=headers
-        )
-        resp.raise_for_status()
-        return resp.json()
+        for attempt in range(RETRY_429_MAX + 1):
+            await bucket.take(OP_COST)
+            # Re-sign every attempt: the signature embeds a fresh timestamp that a backoff
+            # sleep would otherwise let go stale.
+            headers = auth_headers(self.private_key, self.key_id, method, sign_path)
+            headers["Content-Type"] = "application/json"
+            resp = await self._client.request(
+                method, endpoint, params=params, json=json_body, headers=headers
+            )
+            # Retry READS only. A 429 on a write (order placement) must surface immediately:
+            # auto-re-POSTing risks a double order, and the executor owns write-retry semantics.
+            if resp.status_code == 429 and attempt < RETRY_429_MAX and not write:
+                # FULL JITTER, not a fixed backoff: independent reader PROCESSES hit the shared
+                # limit together and would otherwise compute the identical sleep, stay in lockstep,
+                # and re-collide on every wake. Random [0, capped-backoff] de-correlates them.
+                # Worst case ~RETRY_429_CAP/attempt; a fully-saturated sequential pass can stretch,
+                # so keep ONE reader — the shared server limit, not this retry, is the real cap.
+                await asyncio.sleep(random.uniform(0, min(RETRY_429_CAP, RETRY_429_BASE * 2 ** attempt)))
+                continue
+            resp.raise_for_status()  # non-429 errors (and the final/ write 429) surface to caller
+            return resp.json()
 
     # ---- read endpoints ----
 
@@ -159,9 +186,6 @@ class KalshiClient:
         if cursor:
             params["cursor"] = cursor
         return await self._request("GET", "/markets", params=params)
-
-    async def get_market(self, ticker: str) -> dict:
-        return await self._request("GET", f"/markets/{ticker}")
 
     async def list_events(self, *, limit: int = 100, status: str = "open",
                           series_ticker: str | None = None,
@@ -199,9 +223,6 @@ class KalshiClient:
         ob = data.get("orderbook", data)
         return _parse_orderbook(ticker, ob)
 
-    async def api_limits(self) -> dict:
-        return await self._request("GET", "/portfolio/account/api-limits")
-
     # ---- write endpoints (gated by executor; never called when EXECUTION_ENABLED is false) ----
 
     async def place_order(self, *, ticker: str, side: str, action: str, count: int,
@@ -214,9 +235,6 @@ class KalshiClient:
         price_field = "yes_price_dollars" if side == "yes" else "no_price_dollars"
         body[price_field] = price_dollars
         return await self._request("POST", "/portfolio/orders", write=True, json_body=body)
-
-    async def cancel_order(self, order_id: str) -> dict:
-        return await self._request("DELETE", f"/portfolio/orders/{order_id}", write=True)
 
 
 def _parse_orderbook(ticker: str, ob: dict) -> OrderBook:

@@ -169,29 +169,58 @@ async def _gather_bounded(coros, limit: int):
     return await asyncio.gather(*(_run(c) for c in coros), return_exceptions=True)
 
 
-async def build_from_event(kalshi_client, raw_event: dict, *, total_stake: float | None = None,
-                           concurrency: int = 8) -> arb_scanner.BinaryArb | None:
-    """Fetch every leg's YES ask for one event and build its complete-set arb, or None.
+@dataclass(frozen=True)
+class WatchEntry:
+    """A short-dated, in-category mutually-exclusive set selected for repeated pricing. Holds
+    everything the fast tier needs (the leg tickers + cached close horizon) so re-pricing
+    fetches ONLY order books, never the event structure again."""
+    event_ticker: str
+    canonical_event: str
+    tickers: tuple[str, ...]
+    days_to_expiry: float | None
 
-    Returns None (skips the event) when it isn't a complete mutually-exclusive set we can
-    fully price — that includes a non-mutually-exclusive event, an event with a single
-    market, or ANY leg whose live book has no YES ask (an incomplete set must never be
-    surfaced as if the $1 guarantee held).
+
+def _select_event(raw_event: dict) -> WatchEntry | None:
+    """SELECT half (pure, no network): apply the category / mutually-exclusive / horizon /
+    leg-cap gates and, if the event survives, return its WatchEntry. None = skip.
+
+    Split from pricing so the two-tier loop can run this on a SLOW cadence (the catalog of
+    what's-expiring-soon changes slowly) while pricing runs every pass (books move constantly).
     """
     ev, markets = _normalize_event(raw_event)
+    # Category gate: keep only the configured event categories (e.g. Crypto, Sports). The
+    # date horizon can't separate crypto/sports from imminent primary races — category can.
+    if config.COMPLETE_SET_CATEGORIES and ev.get("category") not in config.COMPLETE_SET_CATEGORIES:
+        return None
     if not ev.get("mutually_exclusive"):
         return None
     tickers = [m.get("ticker") for m in markets if m.get("ticker")]
     if len(tickers) < 2:
         return None
+    # Horizon gate: focus on short-dated sets (hourly/daily crypto, same-day sports) and skip
+    # long-dated ones (sports futures, far races). Undated events are kept (only a KNOWN
+    # far-out close is dropped); 0 disables the horizon.
+    dte = _event_days_to_expiry(ev, markets)
+    if config.COMPLETE_SET_MAX_DAYS > 0 and dte is not None and dte > config.COMPLETE_SET_MAX_DAYS:
+        return None
     if config.COMPLETE_SET_MAX_LEGS and len(tickers) > config.COMPLETE_SET_MAX_LEGS:
         print(f"complete_set: {ev.get('event_ticker')} has {len(tickers)} legs > cap "
               f"{config.COMPLETE_SET_MAX_LEGS}; skipping (raise COMPLETE_SET_MAX_LEGS).")
         return None
+    event_ticker = ev.get("event_ticker") or raw_event.get("event_ticker") or "?"
+    title = (ev.get("title") or ev.get("sub_title") or "").strip()
+    canonical = f"{event_ticker} — {title}" if title else event_ticker
+    return WatchEntry(event_ticker, canonical, tuple(tickers), dte)
 
-    books = await _gather_bounded([kalshi_client.get_orderbook(t) for t in tickers], concurrency)
+
+async def _price_entry(kalshi_client, entry: WatchEntry, *, total_stake: float | None = None,
+                       concurrency: int = 8) -> arb_scanner.BinaryArb | None:
+    """PRICE half: fetch every leg's live YES ask for one selected set and build its
+    complete-set arb, or None when the set can't be fully priced (any leg missing a YES ask
+    or its book unreachable — an incomplete set must never be surfaced as a $1 guarantee)."""
+    books = await _gather_bounded([kalshi_client.get_orderbook(t) for t in entry.tickers], concurrency)
     legs: list[SetLeg] = []
-    for t, ob in zip(tickers, books, strict=True):
+    for t, ob in zip(entry.tickers, books, strict=True):
         if isinstance(ob, Exception):
             print(f"complete_set: orderbook for {t} failed: {type(ob).__name__}: {ob}")
             return None  # can't price the whole set -> not complete -> skip
@@ -199,65 +228,109 @@ async def build_from_event(kalshi_client, raw_event: dict, *, total_stake: float
         if not ask:
             return None  # a leg with no YES ask -> set incomplete -> skip
         legs.append(SetLeg(market_id=t, yes_ask=ask[0], size=ask[1]))
-
-    event_ticker = ev.get("event_ticker") or raw_event.get("event_ticker") or "?"
-    title = (ev.get("title") or ev.get("sub_title") or "").strip()
-    canonical = f"{event_ticker} — {title}" if title else event_ticker
     return build_complete_set_arb(
-        event_ticker=event_ticker,
-        canonical_event=canonical,
+        event_ticker=entry.event_ticker,
+        canonical_event=entry.canonical_event,
         legs=legs,
-        days_to_expiry=_event_days_to_expiry(ev, markets),
+        days_to_expiry=entry.days_to_expiry,
         total_stake=total_stake,
         mutually_exclusive=True,
-        expected_n=len(tickers),
+        expected_n=len(entry.tickers),
     )
+
+
+async def build_from_event(kalshi_client, raw_event: dict, *, total_stake: float | None = None,
+                           concurrency: int = 8) -> arb_scanner.BinaryArb | None:
+    """Select + price one raw event in a single call (standalone path). None when it isn't a
+    complete, in-category, short-dated mutually-exclusive set we can fully price."""
+    entry = _select_event(raw_event)
+    if entry is None:
+        return None
+    return await _price_entry(kalshi_client, entry, total_stake=total_stake, concurrency=concurrency)
+
+
+async def _enumerate_events(kalshi_client, *, series: list[str] | None = None,
+                            status: str = "open", per_series_limit: int = 200) -> list[dict]:
+    """Page the Kalshi catalog (with nested markets) into raw event dicts. Honors an explicit
+    `series` list, else config.COMPLETE_SET_SERIES; an empty list => every open event (bounded
+    by COMPLETE_SET_MAX_EVENTS). A failing page is logged and ends that series, never fatal."""
+    raw_events: list[dict] = []
+    series_list = series if series is not None else config.COMPLETE_SET_SERIES
+    targets = series_list or [None]
+    cap = per_series_limit if series_list else config.COMPLETE_SET_MAX_EVENTS
+    for s in targets:
+        cursor = None
+        fetched = 0
+        while fetched < cap:
+            try:
+                page = await kalshi_client.list_events(
+                    limit=min(200, cap - fetched), status=status,
+                    series_ticker=s, with_nested_markets=True, cursor=cursor,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"complete_set: list_events {s or 'ALL'} failed: {type(e).__name__}: {e}")
+                break
+            evs = page.get("events", [])
+            raw_events.extend(evs)
+            fetched += len(evs)
+            cursor = page.get("cursor")
+            if not evs or not cursor:
+                break
+    return raw_events
+
+
+async def discover_watchlist(kalshi_client, *, series: list[str] | None = None,
+                             status: str = "open", per_series_limit: int = 200) -> list[WatchEntry]:
+    """SLOW tier: enumerate the catalog once and return the in-category, short-dated sets to
+    watch (their leg tickers cached). Run on a slow cadence (config.COMPLETE_SET_DISCOVERY_SEC) —
+    what's-expiring-soon changes far slower than prices do. No order-book fetches here."""
+    raw_events = await _enumerate_events(kalshi_client, series=series, status=status,
+                                         per_series_limit=per_series_limit)
+    watchlist = [e for e in (_select_event(raw) for raw in raw_events) if e is not None]
+    horizon = f"<= {config.COMPLETE_SET_MAX_DAYS:g}d" if config.COMPLETE_SET_MAX_DAYS > 0 else "any date"
+    cats = ",".join(config.COMPLETE_SET_CATEGORIES) if config.COMPLETE_SET_CATEGORIES else "all"
+    sample = ", ".join(e.event_ticker for e in watchlist[:8])
+    print(f"complete-set discovery: enumerated {len(raw_events)} events [{cats}] -> "
+          f"{len(watchlist)} short-dated ({horizon}) sets to watch"
+          + (f"; e.g. {sample}" if sample else ""))
+    return watchlist
+
+
+async def price_watchlist(kalshi_client, watchlist: list[WatchEntry], *,
+                          total_stake: float | None = None) -> list[arb_scanner.BinaryArb]:
+    """FAST tier: re-price every watched set against its live order books. Cheap relative to
+    discovery — only order-book fetches for the (small) watchlist, no catalog enumeration."""
+    out: list[arb_scanner.BinaryArb] = []
+    for entry in watchlist:
+        try:
+            arb = await _price_entry(kalshi_client, entry, total_stake=total_stake)
+        except Exception as e:  # noqa: BLE001
+            print(f"complete_set: pricing {entry.event_ticker} failed: {type(e).__name__}: {e}")
+            arb = None
+        if arb is not None:
+            out.append(arb)
+    return out
 
 
 async def scan_complete_sets(kalshi_client, *, series: list[str] | None = None,
                              event_tickers: list[str] | None = None,
                              status: str = "open", total_stake: float | None = None,
                              per_series_limit: int = 200) -> list[arb_scanner.BinaryArb]:
-    """Enumerate mutually-exclusive Kalshi events and detect a complete-set arb in each.
-
-    Pass explicit `event_tickers` to scan just those; otherwise enumerate the configured
-    `series` (config.COMPLETE_SET_SERIES) via list_events with nested markets. A failing
-    series/event is logged and skipped, never fatal — one bad ladder can't abort the pass.
-    """
-    raw_events: list[dict] = []
+    """Discover + price in one call (standalone path: --once, tests). The live daemon instead
+    calls discover_watchlist on a slow cadence and price_watchlist every pass. Pass explicit
+    `event_tickers` to scan just those."""
     if event_tickers:
+        watchlist: list[WatchEntry] = []
         for et in event_tickers:
             try:
-                raw_events.append(await kalshi_client.get_event(et))
+                raw = await kalshi_client.get_event(et)
             except Exception as e:  # noqa: BLE001 — one bad event must not abort the scan
                 print(f"complete_set: get_event {et} failed: {type(e).__name__}: {e}")
+                continue
+            entry = _select_event(raw)
+            if entry is not None:
+                watchlist.append(entry)
     else:
-        for s in (series if series is not None else config.COMPLETE_SET_SERIES):
-            cursor = None
-            fetched = 0
-            while fetched < per_series_limit:
-                try:
-                    page = await kalshi_client.list_events(
-                        limit=min(200, per_series_limit - fetched), status=status,
-                        series_ticker=s, with_nested_markets=True, cursor=cursor,
-                    )
-                except Exception as e:  # noqa: BLE001
-                    print(f"complete_set: list_events {s} failed: {type(e).__name__}: {e}")
-                    break
-                evs = page.get("events", [])
-                raw_events.extend(evs)
-                fetched += len(evs)
-                cursor = page.get("cursor")
-                if not evs or not cursor:
-                    break
-
-    out: list[arb_scanner.BinaryArb] = []
-    for raw in raw_events:
-        try:
-            arb = await build_from_event(kalshi_client, raw, total_stake=total_stake)
-        except Exception as e:  # noqa: BLE001
-            print(f"complete_set: build_from_event failed: {type(e).__name__}: {e}")
-            arb = None
-        if arb is not None:
-            out.append(arb)
-    return out
+        watchlist = await discover_watchlist(kalshi_client, series=series, status=status,
+                                             per_series_limit=per_series_limit)
+    return await price_watchlist(kalshi_client, watchlist, total_stake=total_stake)

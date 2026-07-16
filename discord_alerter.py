@@ -66,17 +66,24 @@ async def send(alert_type: str, title: str, body: str,
     if fields:
         embed["fields"] = fields
 
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(webhook, json={"embeds": [embed]})
-            r.raise_for_status()
-    except httpx.HTTPError as e:
-        print(f"Discord webhook failed: {e}")
-        log_alert(alert_type, title, body, status="failed")
-        return False
+    # Bounded retry with backoff: a momentary network/Discord blip must not silently drop a
+    # critical alert (e.g. [UNHEDGED — LEG OPEN], which needs manual action). 3 attempts. (R50)
+    last_err = None
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.post(webhook, json={"embeds": [embed]})
+                r.raise_for_status()
+            log_alert(alert_type, title, body, status="sent")
+            return True
+        except httpx.HTTPError as e:
+            last_err = e
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))  # 0.5s, then 1.0s
 
-    log_alert(alert_type, title, body, status="sent")
-    return True
+    print(f"Discord webhook failed after retries: {last_err}")
+    log_alert(alert_type, title, body, status="failed")
+    return False
 
 
 def _pct(x: float) -> str:
@@ -133,7 +140,7 @@ def arb_fields(arb) -> list[dict]:
     ]
 
 
-async def alert_arb(verdict: str, arb, *, pair=None, extra: str = "") -> bool:
+async def alert_arb(verdict: str, arb, *, pair=None) -> bool:
     """Dispatch the right templated alert for a detected arb + its gate verdict."""
     if verdict == "VALIDATED":
         atype, prefix = "validated", PREFIX["validated"]
@@ -151,7 +158,7 @@ async def alert_arb(verdict: str, arb, *, pair=None, extra: str = "") -> bool:
     # Headline goes in the title + fields (edge, stake, legs). The body is a plain
     # one-liner saying *why* this fired, not a restatement of the numbers.
     title = f"{prefix} {arb.canonical_event}"
-    body = extra or reason
+    body = reason
     if pair is not None:
         body += f"\nApproved pair `{pair.pair_id}` (max {_money(pair.approved_for_max_position)})."
     return await send(atype, title, body, fields=arb_fields(arb))
@@ -223,7 +230,7 @@ def verified_fields(v) -> list[dict]:
     ]
 
 
-async def alert_verified(verdict: str, v, *, pair=None, extra: str = "") -> bool:
+async def alert_verified(verdict: str, v, *, pair=None) -> bool:
     """Dispatch a clean, evidence-first alert for a VERIFIED arb.
 
     Title leads with the accuracy confidence (CONFIRMED / NEEDS REVIEW); the body
@@ -259,12 +266,7 @@ async def alert_verified(verdict: str, v, *, pair=None, extra: str = "") -> bool
 
     badge = _CONFIDENCE_BADGE.get(v.confidence, v.confidence)
     title = f"{badge} · {arb.canonical_event}"
-    body = extra or f"{conf_reason}\n{gate_reason}"
+    body = f"{conf_reason}\n{gate_reason}"
     if pair is not None:
         body += f"\nApproved pair `{pair.pair_id}` (max {_money(pair.approved_for_max_position)})."
     return await send(atype, title, body, fields=verified_fields(v), color=color)
-
-
-# Sync convenience for the dashboard / one-off scripts.
-def send_sync(alert_type: str, title: str, body: str, **kw) -> bool:
-    return asyncio.run(send(alert_type, title, body, **kw))

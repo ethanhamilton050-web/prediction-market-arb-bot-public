@@ -39,7 +39,6 @@ PAGE = """
 </style></head><body>
 <h1>Prediction Market Arb Bot {% if not exec_on %}<span class="tag unvalidated">DETECTION-ONLY</span>{% endif %}</h1>
 <div class="grid">
-  <div class="card"><div class="k">Strategy</div><div class="v">{{cfg.strategy}}</div></div>
   <div class="card"><div class="k">Tax mode</div><div class="v">{{cfg.tax_mode}}</div></div>
   <div class="card"><div class="k">State</div><div class="v">{{cfg.state}}{% if pa_hostile %} <span class="warn">(no state loss deduction)</span>{% endif %}</div></div>
   <div class="card"><div class="k">Kalshi env</div><div class="v">{{cfg.kalshi_env}}</div></div>
@@ -69,7 +68,7 @@ PAGE = """
 {% else %}<tr><td colspan="6">No positions (detection-only).</td></tr>{% endfor %}
 </table>
 
-<h2>Measurement window</h2>
+<h2>Measurement window (last 30 days)</h2>
 <div class="grid">
   <div class="card"><div class="k">Detected / validated</div><div class="v">{{rep.detection.detected}} / {{rep.detection.validated}}</div></div>
   <div class="card"><div class="k">Mean net edge</div><div class="v">{{'%.2f'|format(rep.detection.avg_net_edge*100)}}%</div></div>

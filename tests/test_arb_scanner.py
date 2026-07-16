@@ -63,8 +63,8 @@ def test_net_edge_never_exceeds_gross_edge():
     arb = arb_scanner.find_binary_arb(snaps, total_stake=100)
     assert arb is not None
     assert arb.gross_edge == pytest.approx(0.48)
-    assert arb.net_edge <= arb.gross_edge
-    assert arb.net_edge == pytest.approx(0.48)  # both legs are zero-fee
+    assert arb.net_edge <= arb.gross_edge  # the regression: net (per-payout) never exceeds gross
+    assert arb.net_edge < arb.gross_edge  # polymarket now charges a taker fee, shrinking net below gross
 
 
 def test_no_arb_when_sum_exceeds_one():

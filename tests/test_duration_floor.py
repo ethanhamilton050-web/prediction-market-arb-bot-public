@@ -52,6 +52,20 @@ def test_parse_duration_tiers_always_has_catchall():
     assert tiers[-1][0] == float("inf")  # catch-all appended so nothing falls through
 
 
+def test_price_interval_scales_with_proximity(monkeypatch):
+    # Dynamic pricing cadence: nearer expiry -> shorter interval. Defaults
+    # 0.02:3, 0.25:10, 1:30, inf:120 (seconds).
+    monkeypatch.setattr(config, "COMPLETE_SET_PRICE_TIERS",
+                        config._parse_duration_tiers("0.02:3,0.25:10,1:30,inf:120", tail=120.0))
+    assert config.price_interval_for(0.01) == 3      # ~15 min out -> fastest
+    assert config.price_interval_for(0.2) == 10      # ~5 h
+    assert config.price_interval_for(0.9) == 30      # <1 day
+    assert config.price_interval_for(2.5) == 120     # far/bulk
+    assert config.price_interval_for(None) == 120    # dateless -> slowest tier
+    # nearer is never slower than farther
+    assert config.price_interval_for(0.01) <= config.price_interval_for(2.5)
+
+
 # ---- scanner: sliding floor on the detected arb ----
 
 def test_far_out_small_edge_is_sub_floor():

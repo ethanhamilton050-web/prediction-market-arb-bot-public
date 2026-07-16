@@ -45,7 +45,10 @@ def load_event_map() -> dict:
         return {}
     out: dict[str, dict[str, str]] = {}
     for entry in raw.get("pairs", []):
-        canon = entry["canonical_event"]
+        canon = entry.get("canonical_event")
+        if not canon:  # a hand-edited record missing the label must not KeyError the whole map
+            print(f"event_matcher: skipping pairs entry without canonical_event: {entry}")
+            continue
         for plat, mid in entry.get("markets", {}).items():
             out.setdefault(plat, {})[mid] = canon
     return out
@@ -68,7 +71,6 @@ class ApprovedPair:
     platform_b_market_id: str
     approved_for_max_position: float
     revalidate_after: date | None
-    raw: dict
 
     def market_set(self) -> frozenset[tuple[str, str]]:
         return frozenset({
@@ -120,6 +122,9 @@ def _parse_money(value: str | None) -> float:
     try:
         return float(cleaned) if cleaned else 0.0
     except ValueError:
+        # A malformed amount (e.g. two dots) governs how much REAL money a pair may trade;
+        # don't silently degrade to 0.0 — warn loudly so the bad record gets noticed.
+        print(f"event_matcher: could not parse approved_for_max_position {value!r} -> 0.0 (record malformed)")
         return 0.0
 
 
@@ -130,6 +135,8 @@ def load_approved_pairs() -> dict[str, ApprovedPair]:
     if not directory.exists():
         return out
     for path in sorted(directory.glob("*.md")):
+        if path.name.startswith("_"):
+            continue  # _TEMPLATE.md etc. are scaffolding, not real approval records
         fields = _parse_record(path.read_text(encoding="utf-8"))
         pair_id = fields.get("pair_id") or path.stem
         if not fields.get("platform_a_market_id") or not fields.get("platform_b_market_id"):
@@ -143,7 +150,6 @@ def load_approved_pairs() -> dict[str, ApprovedPair]:
             platform_b_market_id=fields.get("platform_b_market_id", ""),
             approved_for_max_position=_parse_money(fields.get("approved_for_max_position")),
             revalidate_after=_parse_date(fields.get("revalidate_after")),
-            raw=fields,
         )
     return out
 

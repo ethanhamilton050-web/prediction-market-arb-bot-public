@@ -144,7 +144,7 @@ class FakeForecastEx:
         self.books = books
         self.calls = []
 
-    async def get_orderbook(self, symbol, strike=None, *, month=None, flip=False):
+    async def get_orderbook(self, symbol, strike=None, *, month=None, flip=False, fresh=False):
         self.calls.append((symbol, strike, month))
         return self.books[symbol]
 
@@ -177,16 +177,44 @@ async def test_double_look_disproves_when_edge_worsens_beyond_tolerance():
     assert rep.drift > config.DOUBLE_LOOK_TOLERANCE
 
 
-async def test_double_look_holds_when_edge_improves_within_band():
+async def test_double_look_holds_small_improvement_within_tolerance():
     arb = _arb("kalshi", "controlh", 0.73, "forecastex", "HORC", 0.21)  # 6%
-    # YES re-fetches 3c cheaper -> fresh gross 9% (improved, still <= 10% cap). A real
-    # arb that got BETTER between reads must not be discarded.
-    kc = FakeKalshi({"controlh": OrderBook("controlh", yes=[(0.70, 500)], no=[(0.30, 500)])})
+    # YES re-fetches 0.5c cheaper -> fresh gross 6.5%, drift 0.5% <= 1% tol -> still HELD.
+    kc = FakeKalshi({"controlh": OrderBook("controlh", yes=[(0.725, 500)], no=[(0.275, 500)])})
     fx = FakeForecastEx({"HORC": OrderBook("HORC", yes=[(0.79, 500)], no=[(0.21, 500)])})
     rep = await verifier.double_look(arb, kalshi_client=kc, forecastex_client=fx)
     assert rep.status == verifier.HELD
-    assert abs(rep.fresh_gross_edge - 0.09) < 1e-9
-    assert rep.drift > config.DOUBLE_LOOK_TOLERANCE  # drifted, but in the good direction
+
+
+async def test_double_look_disproves_large_favorable_jump():
+    arb = _arb("kalshi", "controlh", 0.73, "forecastex", "HORC", 0.21)  # 6%
+    # YES re-fetches 3c cheaper -> fresh gross 9%, drift 3% > 1% tol. A large favorable
+    # jump is the stale-leg signature (an ask collapsed) and must NOT auto-confirm.
+    kc = FakeKalshi({"controlh": OrderBook("controlh", yes=[(0.70, 500)], no=[(0.30, 500)])})
+    fx = FakeForecastEx({"HORC": OrderBook("HORC", yes=[(0.79, 500)], no=[(0.21, 500)])})
+    rep = await verifier.double_look(arb, kalshi_client=kc, forecastex_client=fx)
+    assert rep.status == verifier.DISPROVED
+    assert rep.drift > config.DOUBLE_LOOK_TOLERANCE
+
+
+async def test_double_look_disproves_phantom_leg_outside_price_band():
+    arb = _arb("kalshi", "controlh", 0.73, "forecastex", "HORC", 0.21)  # 6%
+    # YES collapses to a 0.01 ask while NO rises to 0.94: summed cost 0.95 still looks
+    # plausible (5% edge), but the 0.01 leg is a stale phantom below the price band.
+    kc = FakeKalshi({"controlh": OrderBook("controlh", yes=[(0.01, 500)], no=[(0.99, 500)])})
+    fx = FakeForecastEx({"HORC": OrderBook("HORC", yes=[(0.06, 500)], no=[(0.94, 500)])})
+    rep = await verifier.double_look(arb, kalshi_client=kc, forecastex_client=fx)
+    assert rep.status == verifier.DISPROVED
+    assert "band" in rep.detail
+
+
+async def test_double_look_unavailable_when_leg_refetches_to_zero():
+    arb = _arb("kalshi", "controlh", 0.73, "forecastex", "HORC", 0.21)
+    # YES re-fetches to a 0.0 ask (empty/phantom side) -> not-available, not a 0-cost leg.
+    kc = FakeKalshi({"controlh": OrderBook("controlh", yes=[(0.0, 500)], no=[(0.30, 500)])})
+    fx = FakeForecastEx({"HORC": OrderBook("HORC", yes=[(0.79, 500)], no=[(0.21, 500)])})
+    rep = await verifier.double_look(arb, kalshi_client=kc, forecastex_client=fx)
+    assert rep.status == verifier.UNAVAILABLE
 
 
 async def test_double_look_unavailable_when_leg_cannot_be_refetched():
@@ -336,6 +364,42 @@ async def test_verify_candidates_reuses_shared_clients(monkeypatch):
     clients = SimpleNamespace(kalshi=kc, forecastex=fx, polymarket=None)
     out = await verifier.verify_candidates([good], clients=clients)
     assert out[0].confidence == verifier.CONFIRMED
+
+
+async def test_verify_candidates_opens_polymarket_client_without_key_gate(monkeypatch):
+    # Regression: config.POLYMARKET_API_KEY_ID doesn't exist (polymarket_clob.py is a
+    # public no-key read client). The old gate raised an uncaught AttributeError the
+    # instant a polymarket leg needed the owns_clients path (clients=None) -- crashing
+    # the whole batch instead of degrading just that leg like a down venue normally does.
+    monkeypatch.setattr(config, "KALSHI_API_KEY_ID", None)   # keep kalshi client unopened
+    monkeypatch.setattr(config, "FORECASTEX_ENABLED", False)
+    opened = []
+
+    async def _fake_open(platform):
+        opened.append(platform)
+        return FakeKalshi({"PM": OrderBook("PM", yes=[(0.73, 500)], no=[(0.27, 500)])})
+
+    monkeypatch.setattr(verifier, "_open_client", _fake_open)
+    arb = _arb("kalshi", "controlh", 0.73, "polymarket", "PM", 0.21)
+    out = await verifier.verify_candidates([arb], clients=None)  # must not raise
+    assert opened == ["polymarket"]
+    assert out[0].confidence == verifier.REVIEW   # kalshi leg unavailable -> can't CONFIRM
+
+
+async def test_refetch_leg_polymarket_never_calls_broken_client():
+    # Regression: polymarket_clob.PolymarketCLOB.get_orderbook needs (yes_token_id,
+    # no_token_id) but ArbLeg only carries one market_id -- _refetch_leg must not
+    # attempt that call at all. Relying on the broad except to swallow the resulting
+    # TypeError was the landmine; assert the call is never even made.
+    arb = _arb("kalshi", "controlh", 0.73, "polymarket", "PM", 0.21)
+    poly_leg = next(leg for leg in arb.legs if leg.platform == "polymarket")
+
+    class BoomClient:
+        async def get_orderbook(self, *a, **k):
+            raise AssertionError("polymarket get_orderbook must not be called from _refetch_leg")
+
+    price, size = await verifier._refetch_leg(poly_leg, polymarket_client=BoomClient())
+    assert (price, size) == (None, None)
 
 
 async def test_relook_top_k_limits_refetch_to_highest_edge(monkeypatch):

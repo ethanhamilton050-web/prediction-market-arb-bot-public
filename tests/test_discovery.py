@@ -123,6 +123,28 @@ def test_build_pair_plan_stamps_close_time():
     assert plan[0].fx_side == "same"            # 'greater' bucket stays unflipped
 
 
+def test_build_pair_plan_same_strike_above_below_no_canonical_collision():
+    # Same numeric threshold, opposite bucket directions, BOTH title fields blank (a real
+    # Kalshi possibility) must not collide onto the same canonical_event -- otherwise
+    # ingest merges an 'Above' candidate's snapshots with a 'Below' candidate's under one
+    # key and the scanner can cross-pair legs neither candidate intended.
+    above = _cpi_market(4.0, 0.5, 0.5)
+    above["yes_sub_title"] = ""
+    above["subtitle"] = ""
+    below = _cpi_market(4.0, 0.5, 0.5)
+    below["ticker"] = "KXCPIYOY-26JUL-T4.0-BELOW"
+    below["yes_sub_title"] = ""
+    below["subtitle"] = ""
+    below["strike_type"] = "less"
+    below["floor_strike"] = ""
+    below["cap_strike"] = 4.0
+    events = discovery.group_by_event([above, below])
+    plan = discovery.build_pair_plan(events)
+    assert len(plan) == 2
+    canon = {c.canonical_event for c in plan}
+    assert len(canon) == 2, f"canonical_event collided: {canon}"
+
+
 def test_forecastex_month_of_parses_kalshi_period():
     assert discovery.forecastex_month_of("KXCPIYOY-26AUG") == "0826"
     assert discovery.forecastex_month_of("KXCPIYOY-26JUL-T3.0") == "0726"
@@ -141,7 +163,6 @@ def test_build_pair_plan_stamps_reference_month():
         m["event_ticker"] = "KXCPIYOY-26AUG"
     plan = discovery.build_pair_plan(discovery.group_by_event(markets))
     assert plan and all(c.forecastex_month == "0826" for c in plan)
-    assert plan[0].as_dict()["forecastex_month"] == "0826"
 
 
 def test_suggest_prefers_more_specific_match():

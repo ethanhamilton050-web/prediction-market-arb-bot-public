@@ -65,6 +65,16 @@ def test_slippage_and_edge():
     assert abs(e["mean_drag"] - (0.04 - 0.035)) < 1e-9
 
 
+def test_measurement_window_excludes_old_rows():
+    _seed()
+    # Backdate e1's arb 60 days; a 30-day window must drop it, all-time must keep it (R24).
+    with database.connect() as c:
+        c.execute("UPDATE arbs SET detected_at = datetime('now','-60 days') WHERE canonical_event='e1'")
+    rep = reporting.measurement_window_report(window_days=30)
+    assert rep["detection"]["detected"] == 1          # only the fresh e2 arb
+    assert reporting.detection_stats()["detected"] == 2  # all-time sees both
+
+
 def test_approvals_and_pnl():
     _seed()
     a = reporting.approval_stats()

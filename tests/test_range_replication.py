@@ -5,15 +5,12 @@ import range_replication as rr
 
 def _ladder():
     # CPI ladder around 2.0..2.6 with C (above) and P (below) at each strike.
-    raw = [
-        {"strike": 2.0, "right": "C", "price": 0.80, "size": 300},
-        {"strike": 2.0, "right": "P", "price": 0.20, "size": 300},
-        {"strike": 2.2, "right": "C", "price": 0.55, "size": 300},
-        {"strike": 2.2, "right": "P", "price": 0.45, "size": 300},
-        {"strike": 2.4, "right": "C", "price": 0.30, "size": 300},
-        {"strike": 2.4, "right": "P", "price": 0.70, "size": 300},
+    specs = [
+        (2.0, "C", 0.80), (2.0, "P", 0.20),
+        (2.2, "C", 0.55), (2.2, "P", 0.45),
+        (2.4, "C", 0.30), (2.4, "P", 0.70),
     ]
-    return rr.parse_ladder(raw)
+    return [rr.LadderLeg(strike=s, right=r, price=p, size=300) for s, r, p in specs]
 
 
 def test_bucket_contains():
@@ -60,8 +57,14 @@ def test_build_arb_returns_none_when_no_edge():
     assert arb is None
 
 
-def test_meets_floor():
+def test_build_arb_sizes_from_stake_and_depth():
+    # Regression: contracts must be sized from stake/depth, not pinned to 1.
+    # cost = 0.20 + 0.45 + 0.30 = 0.95; stake 100 -> ~105 sets; depth 300 -> max 150 -> want ~105.
     arb = rr.build_replicated_arb(
         canonical_event="CPI", kalshi_market_id="KXCPI-22-24",
-        kalshi_yes_price=0.20, ladder=_ladder(), bucket=rr.Bucket(2.2, 2.4))
-    assert rr.meets_floor(arb) is (arb.net_edge >= 0.015)
+        kalshi_yes_price=0.20, kalshi_size=300, ladder=_ladder(),
+        bucket=rr.Bucket(2.2, 2.4), total_stake=100.0)
+    assert arb.contracts > 1.0
+    assert arb.contracts == pytest.approx(100.0 / 0.95)
+    assert arb.max_contracts == pytest.approx(150.0)  # 0.5 * thinnest depth
+    assert arb.net_edge < arb.gross_edge

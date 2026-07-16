@@ -43,6 +43,7 @@ import executor
 import live
 import reporting
 import settlement
+import venue_clients
 from arb_scanner import ArbLeg, BinaryArb
 
 _money = discord_alerter._money
@@ -77,6 +78,21 @@ class BotState:
             self.daily_realized_loss = 0.0
         if realized_pnl < 0:
             self.daily_realized_loss += -realized_pnl
+
+    def rehydrate_daily_loss(self) -> tuple[float, int]:
+        """Restore today's loss accumulator from the durable ledger after a restart.
+
+        In-memory only, a mid-day crash/restart zeroed the DAILY_LOSS_STOP_USD guard.
+        Settled losses are recovered from tax_ledger; bailout unwind losses are NOT
+        persisted (only returned at bailout time), so the restored figure is a LOWER
+        BOUND whenever any position bailed out today — the bailout count is returned
+        so the caller can tell the operator. max() so a live accumulator never shrinks.
+        """
+        cutoff = (_dt.datetime.combine(self.loss_day, _dt.time.min)
+                  .astimezone(_dt.UTC).isoformat())
+        settled = database.settled_loss_cents_since(cutoff) / 100.0
+        self.daily_realized_loss = max(self.daily_realized_loss, settled)
+        return self.daily_realized_loss, database.bailed_out_positions_since(cutoff)
 
     def mode(self) -> str:
         return "autonomous" if self.autonomous else "manual"
@@ -150,17 +166,35 @@ async def _execute_and_report(channel, arb, verdict, pair, *, mode: str, decided
         return
 
     # --- record the authorization, then attempt execution ---
-    decision = "auto_approved" if mode == "autonomous" else "approved"
+    # A /testarb drill posts a real card; tag its audit rows 'drill' so they don't pollute
+    # the approvals trail / approval_stats as genuine authorizations (R51).
+    is_drill = any(getattr(leg, "market_id", "").startswith("TEST-") for leg in arb.legs)
+    decision = ("drill" if is_drill
+                else "auto_approved" if mode == "autonomous" else "approved")
     database.record_approval(
         arb_dedup_key=arb.dedup_key, canonical_event=arb.canonical_event,
         tax_bucket=arb.tax_bucket, net_edge=arb.net_edge, total_stake=arb.total_stake,
-        decision=decision, mode=mode, decided_by=decided_by, detail="passed guardrails",
+        decision=decision, mode=mode, decided_by=decided_by, detail="authorized; attempting execution",
     )
+
+    def _audit(result: str, detail: str) -> None:
+        # Follow-up row reflecting what ACTUALLY happened, so the trail isn't left claiming
+        # 'approved' when execution errored, bailed, or placed nothing (R49).
+        database.record_approval(
+            arb_dedup_key=arb.dedup_key, canonical_event=arb.canonical_event,
+            tax_bucket=arb.tax_bucket, net_edge=arb.net_edge, total_stake=arb.total_stake,
+            decision=("drill_" + result if is_drill else result),
+            mode=mode, decided_by=decided_by, detail=detail)
 
     try:
         outcome = await executor.execute_arb(arb, verdict, pair)
     except Exception as e:  # noqa: BLE001 — never let one bad arb kill the loop
-        await discord_alerter.send("error", "[EXECUTION ERROR]", f"{arb.canonical_event}\n`{e}`")
+        _audit("failed", f"execution error: {e}")
+        # Alerts must never carry raw exception text to Discord — transport/auth errors
+        # (e.g. httpx.HTTPStatusError) embed request URLs/headers in str(e). Type only,
+        # matching venue_clients._ops_alert; the full str(e) stays in the local audit row above.
+        await discord_alerter.send(
+            "error", "[EXECUTION ERROR]", f"{arb.canonical_event}\n`{type(e).__name__}`")
         return
 
     pos = outcome.get("position_id")
@@ -170,9 +204,11 @@ async def _execute_and_report(channel, arb, verdict, pair, *, mode: str, decided
     if outcome.get("realized_pnl") is not None:
         STATE.record_realized(outcome["realized_pnl"])
     if outcome.get("bailout"):
+        _audit("bailed_out", "; ".join(outcome.get("reasons", [])) or "bailout")
         # execute_arb already fired the detailed [BAILOUT EXECUTED] / [UNHEDGED] alert.
         return
     if outcome.get("placed"):
+        _audit("executed", f"position #{pos} open")
         re = outcome.get("realized_edge")
         re_txt = f" · realized edge {_pct(re)}" if re is not None else ""
         await discord_alerter.send(
@@ -183,6 +219,7 @@ async def _execute_and_report(channel, arb, verdict, pair, *, mode: str, decided
         )
     else:
         reasons = ", ".join(outcome.get("reasons", [])) or "preflight blocked"
+        _audit("not_placed", reasons)
         await discord_alerter.send(
             "info", "[APPROVED — NOT PLACED]",
             f"{arb.canonical_event}\nAuthorized by **{decided_by}** ({mode}), but execution "
@@ -299,10 +336,15 @@ async def _post_approval_request(arb, verdict, pair, verification=None) -> None:
     )
 
 
-async def approval_handler(arb, verdict, pair, verification=None) -> None:
-    """Routed here by live.scan_once for every CONFIRMED + VALIDATED arb."""
+async def approval_handler(arb, verdict, pair, verification=None) -> bool:
+    """Routed here by live.scan_once for every CONFIRMED + VALIDATED arb.
+
+    Returns True when the arb was actually delivered (card posted or auto-fired) so the
+    scanner consumes its cooldown; returns False when halted, so a halted-bot drop keeps
+    the cooldown open and the arb re-surfaces once the operator un-halts.
+    """
     if STATE.halted:
-        return
+        return False
 
     if STATE.autonomous:
         within_guardrails = (
@@ -314,25 +356,56 @@ async def approval_handler(arb, verdict, pair, verification=None) -> None:
                 _commands_channel(), arb, verdict, pair,
                 mode="autonomous", decided_by="AUTONOMOUS",
             )
-            return
+            return True
         # Edge/stake outside the auto envelope -> fall back to a manual card.
     await _post_approval_request(arb, verdict, pair, verification)
+    return True
 
 
 async def _scan_loop() -> None:
     database.init_db()
+    # Crash recovery (R19): a position left 'open' with no failure_mode was inserted at
+    # execution start but never finalized — a crash may have placed orders not fully recorded.
+    # Surface it loudly so the operator reconciles against the venues before trading resumes.
+    stuck = database.positions_open_unfinalized()
+    if stuck:
+        ids = ", ".join(f"#{p['id']}" for p in stuck)
+        await discord_alerter.send(
+            "error", "[RECONCILE — UNFINALIZED POSITIONS]",
+            f"{len(stuck)} position(s) left mid-execution (open, no failure_mode): {ids}.\n"
+            "A crash may have placed orders that weren't fully recorded — reconcile against "
+            "the venues before trading.")
+    # Restore the DAILY_LOSS_STOP accumulator — in-memory only, a mid-day restart
+    # forgot the day's realized losses and the kill switch could be defeated by a bounce.
+    restored, bailed_today = STATE.rehydrate_daily_loss()
+    if restored > 0:
+        print(f"daily-loss accumulator restored: ${restored:,.2f} from today's settled ledger")
+    if bailed_today:
+        await discord_alerter.send(
+            "error", "[KILL-SWITCH LOWER BOUND]",
+            f"{bailed_today} position(s) bailed out earlier today; their unwind losses are "
+            f"not persisted, so the restored daily-loss figure (${restored:,.2f}) UNDERCOUNTS "
+            "the day. Consider /halt if the day was rough.")
     memory = live.AlertMemory(last_seen={})
     print(f"scan loop started (interval={config.SCAN_INTERVAL_SEC}s, mode={STATE.mode()})")
-    while True:
-        if not STATE.halted:
-            try:
-                await live.scan_once(
-                    memory, min_net_edge=0.0, cooldown_min=live.DEFAULT_COOLDOWN_MIN,
-                    approval_handler=approval_handler,
-                )
-            except Exception:  # noqa: BLE001 — a scan error must not kill the bot
-                traceback.print_exc()
-        await asyncio.sleep(config.SCAN_INTERVAL_SEC)
+    # Open venue clients ONCE and reuse across passes (R23): the IBKR Gateway connects a
+    # single time instead of being re-handshaked every pass, and ForecastEx's strike-ladder
+    # / quote caches stay warm. ensure_healthy reconnects a dropped socket. Mirrors live.run.
+    clients = await venue_clients.open_clients()
+    try:
+        while True:
+            if not STATE.halted:
+                try:
+                    await venue_clients.ensure_healthy(clients)
+                    await live.scan_once(
+                        memory, min_net_edge=0.0, cooldown_min=live.DEFAULT_COOLDOWN_MIN,
+                        approval_handler=approval_handler, clients=clients,
+                    )
+                except Exception:  # noqa: BLE001 — a scan error must not kill the bot
+                    traceback.print_exc()
+            await asyncio.sleep(config.SCAN_INTERVAL_SEC)
+    finally:
+        await venue_clients.close_clients(clients)
 
 
 @bot.event
@@ -344,9 +417,8 @@ async def on_ready() -> None:
     if not config.DISCORD_OPERATOR_USER_ID:
         print("WARNING: DISCORD_OPERATOR_USER_ID is empty — nobody can approve trades. "
               "Set it in .env to your Discord user id.")
-    # Sync slash commands to every server the bot is actually a member of, so they
-    # appear regardless of whether DISCORD_GUILD_ID matches. A 403 here means the
-    # bot was invited WITHOUT the applications.commands scope — re-invite to fix.
+    # Sync slash commands to every server the bot is actually a member of. A 403 here means
+    # the bot was invited WITHOUT the applications.commands scope — re-invite to fix.
     invite_url = (f"https://discord.com/api/oauth2/authorize?client_id={bot.user.id}"
                   "&permissions=84992&scope=bot%20applications.commands")
     for g in guilds:
@@ -461,7 +533,7 @@ async def positions(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(description="Realized P&L and edge stats from the measurement window.")
 async def pnl(interaction: discord.Interaction) -> None:
-    rep = reporting.measurement_window_report()
+    rep = reporting.measurement_window_report(_dt.date.today().year)  # scope to current tax year
     e, p = rep["edge"], rep["pnl"]
     embed = discord.Embed(title="P&L / measurement window", color=0x57F287)
     embed.add_field(name="Realized P&L", value=_money(p["total_pnl"]), inline=True)
@@ -489,9 +561,24 @@ async def settle(interaction: discord.Interaction, position_id: int, winners: st
     if not _require_operator(interaction):
         await interaction.response.send_message("🚫 Operator only.", ephemeral=True)
         return
-    try:
-        winning_sides = dict(part.split("=", 1) for part in winners.split(",") if "=" in part)
-    except ValueError:
+    # Build the map, rejecting CONFLICTING duplicate market_ids: dict() would silently keep
+    # only the last value and settle some legs against the wrong side -> a wrong, permanent
+    # tax-ledger row with no un-settle path (R27).
+    winning_sides: dict[str, str] = {}
+    conflicts = []
+    for part in winners.split(","):
+        if "=" not in part:
+            continue
+        k, v = (s.strip() for s in part.split("=", 1))
+        if k in winning_sides and winning_sides[k] != v:
+            conflicts.append(k)
+        winning_sides[k] = v
+    if conflicts:
+        await interaction.response.send_message(
+            f"⚠️ Conflicting duplicate market_id(s): {', '.join(sorted(set(conflicts)))}. "
+            "Fix and re-send.", ephemeral=True)
+        return
+    if not winning_sides:
         await interaction.response.send_message("Bad format. Use `K1=yes,F1=yes`.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)

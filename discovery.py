@@ -24,7 +24,7 @@ record (event_matcher.gate) — nothing here authorizes a trade.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import boundaries
 import config
@@ -261,8 +261,12 @@ async def discover_forecastex_catalog(fx_client, *, search_terms: list[str] | No
     """
     base = dict(FORECASTEX_CATALOG if curated is None else curated)
     try:
-        products = await fx_client.discover_symbols(search_terms=search_terms)
-    except Exception as e:  # noqa: BLE001 — fall back to curated; never abort discovery
+        # wait_for bounds a HANG, not just a raise: the IBKR socket can stall silently with
+        # no response and no error, which would otherwise block discovery (and the live
+        # pass that awaits it) forever. On timeout/error, degrade to the curated catalog.
+        products = await asyncio.wait_for(
+            fx_client.discover_symbols(search_terms=search_terms), timeout=30.0)
+    except Exception as e:  # noqa: BLE001 — incl. TimeoutError; fall back, never abort discovery
         print(f"discover_forecastex_catalog: enumeration failed: {type(e).__name__}: {e}")
         return base
     catalog = build_forecastex_catalog(products, curated=base)
@@ -310,23 +314,6 @@ class PairCandidate:
     lower_strike: float | None = None
     upper_strike: float | None = None
 
-    def as_dict(self) -> dict:
-        return {
-            "canonical_event": self.canonical_event,
-            "kalshi_ticker": self.kalshi_ticker,
-            "forecastex_symbol": self.forecastex_symbol,
-            "forecastex_strike": self.forecastex_strike,
-            "strike_type": self.strike_type,
-            "kalshi_yes_ask": self.kalshi_yes_ask,
-            "kalshi_no_ask": self.kalshi_no_ask,
-            "forecastex_month": self.forecastex_month,
-            "close_time": self.close_time,
-            "fx_side": self.fx_side,
-            "pair_kind": self.pair_kind,
-            "lower_strike": self.lower_strike,
-            "upper_strike": self.upper_strike,
-        }
-
 
 def build_pair_plan(events: list[KalshiEvent]) -> list[PairCandidate]:
     """Turn discovered Kalshi ladders into concrete strike-matched pair candidates.
@@ -372,7 +359,7 @@ def build_pair_plan(events: list[KalshiEvent]) -> list[PairCandidate]:
                 # 'between [lower, upper)' range bucket -> a 3-leg buy-only replication
                 # (Kalshi bucket-YES + ForecastEx P@lower + C@upper). The scanner builds
                 # the hedge; it skips the pair if ForecastEx lacks either boundary strike.
-                sub = b.sub_title or f"{b.floor_strike}-{b.cap_strike}"
+                sub = b.sub_title or f"between:{b.floor_strike}-{b.cap_strike}"
                 out.append(PairCandidate(
                     canonical_event=f"{ev.event_ticker} — {sub}",
                     kalshi_ticker=b.ticker,
@@ -391,7 +378,7 @@ def build_pair_plan(events: list[KalshiEvent]) -> list[PairCandidate]:
                 continue
             else:
                 continue  # unknown / missing strike (or range replication disabled)
-            sub = b.sub_title or f"{strike}"
+            sub = b.sub_title or f"{b.strike_type}:{strike}"
             out.append(PairCandidate(
                 canonical_event=f"{ev.event_ticker} — {sub}",
                 kalshi_ticker=b.ticker,
@@ -462,9 +449,14 @@ async def discover_all_open(client, *, status: str = "open", max_markets: int = 
     raw: list[dict] = []
     cursor = None
     while len(raw) < max_markets:
-        page = await client.list_markets(
-            limit=min(page_limit, max_markets - len(raw)), status=status, cursor=cursor,
-        )
+        try:
+            page = await client.list_markets(
+                limit=min(page_limit, max_markets - len(raw)), status=status, cursor=cursor,
+            )
+        except Exception as e:  # noqa: BLE001 — one bad page must not discard the whole scan
+            print(f"discover_all_open: page failed ({type(e).__name__}: {e}); "
+                  f"keeping {len(raw)} markets gathered so far")
+            break
         markets = page.get("markets", [])
         raw.extend(markets)
         cursor = page.get("cursor")
@@ -564,7 +556,7 @@ def _write_artifact(events: list[KalshiEvent], plan: list[PairCandidate], path=A
              "buckets": [b.__dict__ for b in ev.buckets]}
             for ev in matched
         ],
-        "pair_plan": [c.as_dict() for c in plan],
+        "pair_plan": [asdict(c) for c in plan],
     }
     # Write atomically: dump to a sibling temp file then os.replace() onto the target,
     # so an interrupted write never leaves a half-written (corrupt) artifact that a

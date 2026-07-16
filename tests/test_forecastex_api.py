@@ -10,6 +10,7 @@ verification V1/V2 (see forecastex_api.py docstring). What IS locked down:
   - that a forecastex leg flows through the scanner as single_bucket and that a
     real Kalshi<->ForecastEx divergence is detected as an arb
 """
+import asyncio
 from types import SimpleNamespace
 
 import arb_scanner
@@ -260,6 +261,43 @@ async def test_quote_cache_disabled_when_ttl_zero(monkeypatch):
     assert client._ib.reqtickers_calls == 2  # no caching -> fetched each time
 
 
+# ---- a connected-but-unresponsive Gateway must time out, not hang forever ----
+
+class _HangingIB:
+    """Stays isConnected() True but never answers reqTickers/reqContractDetails."""
+    def isConnected(self):
+        return True
+
+    async def reqTickersAsync(self, *contracts):
+        await asyncio.sleep(10)  # would hang forever without a wait_for around it
+        raise AssertionError("should have timed out before this returned")
+
+    async def reqContractDetailsAsync(self, contract):
+        await asyncio.sleep(10)
+        raise AssertionError("should have timed out before this returned")
+
+
+async def test_get_orderbook_times_out_instead_of_hanging():
+    # Gateway socket connected but a request never answers -> get_orderbook must return
+    # an empty ladder within self.timeout, not hang the scan loop forever.
+    client = fx.ForecastExClient(timeout=0.05)
+    client._ib = _HangingIB()
+    call = SimpleNamespace(conId=1, right="C", strike=3.0)
+    put = SimpleNamespace(conId=2, right="P", strike=3.0)
+    client._contract_cache[("CPIY", 3.0, None)] = (call, put)
+    ob = await client.get_orderbook("CPIY", strike=3.0)
+    assert ob.best_yes_ask() is None and ob.best_no_ask() is None
+
+
+async def test_resolve_yes_no_times_out_instead_of_hanging():
+    # Same failure mode one level down: reqContractDetails itself never answers.
+    client = fx.ForecastExClient(timeout=0.05)
+    client._ib = _HangingIB()
+    yes, no = await client.resolve_yes_no("CPIY", 3.0)
+    assert yes is None and no is None
+    assert ("CPIY", 3.0, None) not in client._contract_cache  # not cached; can retry later
+
+
 # ---- place_order decodes the encoded market_id + honours flip (the execution-path bug) ----
 
 class _FakeTrade:
@@ -330,8 +368,47 @@ async def test_place_order_honours_flip_orientation(monkeypatch):
     assert out_yes["status"] == "filled"
     assert client._ib.placed_contract is put   # flipped 'yes' -> the put
 
-    out_no = await _place(client, "CPIY@3.0@0826@F", "no")
+    await _place(client, "CPIY@3.0@0826@F", "no")
     assert client._ib.placed_contract is call  # flipped 'no' -> the call
+
+
+class _FakePartialTrade:
+    """FOK-emulated partial: fills `filled` of `count`, then cancels the rest."""
+    def __init__(self, count, filled):
+        self.orderStatus = SimpleNamespace(status="Cancelled", filled=float(filled),
+                                           remaining=float(count - filled), avgFillPrice=0.5)
+
+    def isDone(self):
+        return True
+
+
+class _FakePartialIB(_FakePlacingIB):
+    def __init__(self, filled):
+        super().__init__()
+        self._filled = filled
+
+    def placeOrder(self, contract, order):
+        self.placed_contract = contract
+        return _FakePartialTrade(order.totalQuantity, self._filled)
+
+
+async def test_place_order_partial_fill_reported_as_held(monkeypatch):
+    # FOK emulation can leave a PARTIAL fill (3 of 10) the timeout cancel can't claw back.
+    # ForecastEx is buy-only, so those 3 contracts are genuinely held — the executor must
+    # see filled=True (not 'rejected'), or it abandons a silent naked leg.
+    client = fx.ForecastExClient(readonly=False)
+    client._ib = _FakePartialIB(filled=3)
+    call = SimpleNamespace(conId=1, right="C", strike=3.0)
+    put = SimpleNamespace(conId=2, right="P", strike=3.0)
+
+    async def fake_resolve(symbol, strike=None, *, month=None):
+        return call, put
+
+    monkeypatch.setattr(client, "resolve_yes_no", fake_resolve)
+    out = await _place(client, "CPIY@3.0@0826", "yes")
+    assert out["filled"] is True
+    assert out["status"] == "partial"
+    assert out["fill_size"] == 3
 
 
 def test_dedupe_products_collapses_and_backfills_description():

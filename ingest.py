@@ -40,6 +40,11 @@ def _record_book(platform: str, market_id: str, ob, canonical: str | None,
     return written
 
 
+# NOTE (R33): the legacy event-map ingest functions below pass no expires_at, so their
+# snapshots use the FLAT single-bucket floor (config.min_edge_for falls back to it when the
+# expiry is unknown) — never the looser duration tier, so this is conservative. The PRIMARY
+# path, ingest_discovered_pairs, carries close_time and gets the full duration-aware floor;
+# these remain the fallback used only when the discovery artifact is absent.
 async def ingest_kalshi(client, tickers: list[str], event_map: dict | None = None) -> int:
     event_map = event_map if event_map is not None else event_matcher.load_event_map()
     total = 0

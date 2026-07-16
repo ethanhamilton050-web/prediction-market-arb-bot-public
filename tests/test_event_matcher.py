@@ -19,7 +19,7 @@ def _pair(revalidate_after):
         platform_a="Kalshi", platform_a_market_id="KXFEDDECISION-26JUL",
         platform_b="Polymarket", platform_b_market_id="fed-decision-july-2026",
         approved_for_max_position=50.0,
-        revalidate_after=revalidate_after, raw={},
+        revalidate_after=revalidate_after,
     )
 
 

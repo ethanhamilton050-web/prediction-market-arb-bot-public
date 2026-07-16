@@ -25,7 +25,7 @@ async def _confirmed_verification():
             return kc_book
 
     class FakeFx:
-        async def get_orderbook(self, symbol, strike=None, *, month=None, flip=False):
+        async def get_orderbook(self, symbol, strike=None, *, month=None, flip=False, fresh=False):
             return fx_book
 
     relook = await verifier.double_look(arb, kalshi_client=FakeKalshi(), forecastex_client=FakeFx())

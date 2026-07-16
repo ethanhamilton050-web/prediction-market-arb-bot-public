@@ -35,6 +35,15 @@ def _pause_and_exit(code: int = 0) -> None:
     sys.exit(code)
 
 
+def _prompt(text: str, default: str = "") -> str:
+    """input() that degrades to `default` on a closed/redirected stdin (non-interactive
+    launch from a wrapper/service) instead of raising EOFError and aborting the launcher."""
+    try:
+        return input(text)
+    except EOFError:
+        return default
+
+
 def check_deps() -> None:
     """Warn (and offer to pip install) if any required package is missing."""
     import importlib.util
@@ -45,7 +54,7 @@ def check_deps() -> None:
 
     print("Some required packages are not installed:")
     print("   " + ", ".join(missing))
-    ans = input("Install them now with pip? [Y/n] ").strip().lower()
+    ans = _prompt("Install them now with pip? [Y/n] ", "n").strip().lower()  # EOF -> skip install
     if ans in ("", "y", "yes"):
         cmd = [sys.executable, "-m", "pip", "install", "-r",
                os.path.join(HERE, "requirements.txt")]
@@ -85,7 +94,7 @@ def main() -> None:
     check_deps()
 
     print(MENU)
-    choice = input("Choose [1/2/3/q]: ").strip().lower() or "1"
+    choice = _prompt("Choose [1/2/3/q]: ").strip().lower() or "1"  # EOF -> default option 1
 
     if choice == "1":
         code = run([py, "live.py"])

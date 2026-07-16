@@ -16,8 +16,14 @@ a 0.035 coefficient; we default to the conservative 0.07 and allow override.
 
 Polymarket US
 -------------
-0% trading fee on the DCM order book (research/polymarket.md). We model it as
-zero but keep the hook so a future maker/taker change is a one-line edit.
+NOT 0% (corrected 2026-07-08 against docs.polymarket.us/fees.md). Price-dependent and
+Kalshi-shaped:
+
+    fee = theta * contracts * price * (1 - price)      (banker's-rounded to the cent)
+
+Taker theta = 0.06 (max 1.5% at price 0.50); makers instead earn a rebate (theta = -0.0125),
+plus tiered taker volume rebates. We model the conservative TAKER side because an arb leg must
+often cross the book to lock the hedge — assuming the maker rebate would overstate net edge.
 
 Sportsbook
 ----------
@@ -25,15 +31,15 @@ The vig is already baked into the displayed odds — there is no separate fee li
 The inverse-sum margin computed from the decimal price already reflects it, so the
 explicit fee here is 0. We surface this so the scanner doesn't double-count.
 
-VERIFY before live (memory/polymarket-us-direct-api.md): cross-check the Kalshi
-coefficient and Polymarket 0% against docs.polymarket.com / Kalshi fee schedule.
+Coefficients verified 2026-07-08: Kalshi 0.07 (help.kalshi.com), Polymarket US taker 0.06
+(docs.polymarket.us/fees.md). Re-verify against each venue's live schedule before execution.
 """
 from __future__ import annotations
 
 import math
 
 KALSHI_FEE_COEFFICIENT = 0.07
-KALSHI_FEE_COEFFICIENT_REDUCED = 0.035
+POLYMARKET_TAKER_THETA = 0.06   # docs.polymarket.us/fees.md (maker rebate theta = -0.0125)
 
 
 def _ceil_cent(dollars: float) -> float:
@@ -41,20 +47,27 @@ def _ceil_cent(dollars: float) -> float:
     return math.ceil(round(dollars, 10) * 100) / 100
 
 
-def kalshi_fee(contracts: float, price: float, *, reduced: bool = False) -> float:
+def kalshi_fee(contracts: float, price: float) -> float:
     """Kalshi trading fee in dollars for one side.
 
     price is the per-contract price in dollars (0..1). contracts is the count.
     """
     if contracts <= 0 or not (0.0 <= price <= 1.0):
         return 0.0
-    coeff = KALSHI_FEE_COEFFICIENT_REDUCED if reduced else KALSHI_FEE_COEFFICIENT
-    return _ceil_cent(coeff * contracts * price * (1.0 - price))
+    return _ceil_cent(KALSHI_FEE_COEFFICIENT * contracts * price * (1.0 - price))
 
 
 def polymarket_fee(contracts: float, price: float) -> float:
-    """Polymarket US trading fee — currently 0%."""
-    return 0.0
+    """Polymarket US TAKER trading fee in dollars for one side.
+
+    Kalshi-shaped, price-dependent: theta * contracts * price * (1 - price), banker's-rounded
+    to the cent. Taker theta = 0.06 (max 1.5% at price 0.50); makers earn a rebate instead. We
+    model the conservative taker side (see module docstring). price is 0..1, contracts is a count.
+    """
+    if contracts <= 0 or not (0.0 <= price <= 1.0):
+        return 0.0
+    # round(_, 2) is banker's rounding (round-half-to-even), matching the published schedule.
+    return round(POLYMARKET_TAKER_THETA * contracts * price * (1.0 - price), 2)
 
 
 def sportsbook_fee(contracts: float, price: float) -> float:
@@ -62,11 +75,20 @@ def sportsbook_fee(contracts: float, price: float) -> float:
     return 0.0
 
 
+def forecastex_fee(contracts: float, price: float) -> float:
+    """ForecastEx charges no explicit per-trade fee (0).
+
+    Its own function, NOT an alias of polymarket_fee: aliasing silently broke the moment
+    polymarket_fee stopped being zero (it now charges a taker fee).
+    """
+    return 0.0
+
+
 _FEE_FUNCS = {
     "kalshi": kalshi_fee,
     "polymarket": polymarket_fee,
     "sportsbook": sportsbook_fee,
-    "forecastex": polymarket_fee,  # ForecastEx is also effectively 0 explicit fee
+    "forecastex": forecastex_fee,
 }
 
 

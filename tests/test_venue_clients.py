@@ -6,7 +6,6 @@ import venue_clients
 async def test_open_clients_all_off_returns_empty(monkeypatch):
     # No keys + ForecastEx disabled -> nothing opened, every slot None (seed-only scan).
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", "")
-    monkeypatch.setattr(config, "POLYMARKET_API_KEY_ID", "")
     monkeypatch.setattr(config, "FORECASTEX_ENABLED", False)
     vc = await venue_clients.open_clients()
     assert vc.kalshi is None and vc.polymarket is None and vc.forecastex is None

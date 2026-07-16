@@ -19,6 +19,7 @@ def pin_config(monkeypatch):
     monkeypatch.setattr(config, "MAX_STAKE_USD", 100.0)
     monkeypatch.setattr(config, "COMPLETE_SET_BUFFER", 0.01)
     monkeypatch.setattr(config, "COMPLETE_SET_MAX_LEGS", 64)
+    monkeypatch.setattr(config, "COMPLETE_SET_CATEGORIES", [])  # no category filter unless a test sets one
     monkeypatch.setattr(config, "ARB_MAX_PLAUSIBLE_EDGE_MULTILEG", 0.10)
     monkeypatch.setattr(config, "ARB_MIN_LEG_PRICE", 0.02)
     monkeypatch.setattr(config, "ARB_MAX_LEG_PRICE", 0.98)
@@ -169,3 +170,82 @@ async def test_scan_complete_sets_enumerates_series():
     arbs = await complete_set.scan_complete_sets(kc, series=["KXBTCD"], total_stake=100)
     assert len(arbs) == 1
     assert arbs[0].arb_kind == "complete_set"
+
+
+async def test_two_tier_discover_then_price():
+    # discover_watchlist (slow tier) enumerates + selects without pricing; price_watchlist
+    # (fast tier) prices the cached watchlist and can be re-run without re-enumerating.
+    ev = _mx_event("KXBTCD-25JUN16", ["B1", "B2", "B3"])
+    books = {
+        "B1": OrderBook("B1", yes=[(0.30, 500)], no=[(0.70, 500)]),
+        "B2": OrderBook("B2", yes=[(0.31, 500)], no=[(0.69, 500)]),
+        "B3": OrderBook("B3", yes=[(0.35, 500)], no=[(0.65, 500)]),
+    }
+    kc = FakeKalshi({"KXBTCD-25JUN16": ev}, books)
+    watchlist = await complete_set.discover_watchlist(kc, series=["KXBTCD"])
+    assert len(watchlist) == 1
+    assert watchlist[0].tickers == ("B1", "B2", "B3")       # leg tickers cached for re-pricing
+    arbs = await complete_set.price_watchlist(kc, watchlist, total_stake=100)
+    assert len(arbs) == 1 and arbs[0].arb_kind == "complete_set"
+    # re-price the SAME cached watchlist (the fast-tier loop) — still works, no re-enumeration
+    assert len(await complete_set.price_watchlist(kc, watchlist, total_stake=100)) == 1
+
+
+async def test_category_filter_keeps_only_allowed(monkeypatch):
+    # With a Crypto/Sports allow-list, a same-day Elections set is skipped while an
+    # otherwise-identical Crypto set is priced.
+    monkeypatch.setattr(config, "COMPLETE_SET_CATEGORIES", ["Crypto", "Sports"])
+    books = {
+        "B1": OrderBook("B1", yes=[(0.30, 500)], no=[(0.70, 500)]),
+        "B2": OrderBook("B2", yes=[(0.31, 500)], no=[(0.69, 500)]),
+        "B3": OrderBook("B3", yes=[(0.35, 500)], no=[(0.65, 500)]),
+    }
+    def _ev(cat):
+        return {"event_ticker": f"E-{cat}", "series_ticker": "S", "category": cat,
+                "title": cat, "mutually_exclusive": True,
+                "markets": [{"ticker": t, "close_time": "2026-06-27T00:00:00Z"}
+                            for t in ("B1", "B2", "B3")]}
+    kc = FakeKalshi({}, books)
+    monkeypatch.setattr(config, "COMPLETE_SET_MAX_DAYS", 0.0)  # isolate the category gate
+    assert await complete_set.build_from_event(kc, {"event": _ev("Elections")}) is None
+    assert await complete_set.build_from_event(kc, {"event": _ev("Crypto")}) is not None
+
+
+async def test_horizon_skips_long_dated_set(monkeypatch):
+    # A genuinely-underpriced set that closes years out is skipped when a short horizon is
+    # set (focus = crypto + same-day sports), but scanned when the horizon is disabled.
+    ev = {
+        "event_ticker": "KXCPIYOY-30DEC", "series_ticker": "KXCPIYOY",
+        "title": "CPI", "mutually_exclusive": True,
+        "markets": [{"ticker": t, "close_time": "2030-12-31T00:00:00Z"}
+                    for t in ("B1", "B2", "B3")],
+    }
+    books = {
+        "B1": OrderBook("B1", yes=[(0.30, 500)], no=[(0.70, 500)]),
+        "B2": OrderBook("B2", yes=[(0.31, 500)], no=[(0.69, 500)]),
+        "B3": OrderBook("B3", yes=[(0.35, 500)], no=[(0.65, 500)]),
+    }
+    kc = FakeKalshi({"x": ev}, books)
+    monkeypatch.setattr(config, "COMPLETE_SET_MAX_DAYS", 3.0)
+    assert await complete_set.build_from_event(kc, {"event": ev}) is None   # far-out -> skipped
+    monkeypatch.setattr(config, "COMPLETE_SET_MAX_DAYS", 0.0)
+    assert await complete_set.build_from_event(kc, {"event": ev}) is not None  # horizon off -> scanned
+
+
+async def test_scan_complete_sets_empty_series_scans_every_event(monkeypatch):
+    # Empty series list => scan-all mode: events across DIFFERENT series are all reached
+    # (series_ticker=None), so a non-crypto set surfaces without being named in config.
+    monkeypatch.setattr(config, "COMPLETE_SET_MAX_EVENTS", 5000)
+    btc = _mx_event("KXBTCD-X", ["B1", "B2", "B3"], series="KXBTCD")
+    race = _mx_event("KXSENRACE-X", ["S1", "S2"], series="KXSENRACE")  # not a crypto series
+    books = {
+        "B1": OrderBook("B1", yes=[(0.30, 500)], no=[(0.70, 500)]),
+        "B2": OrderBook("B2", yes=[(0.31, 500)], no=[(0.69, 500)]),
+        "B3": OrderBook("B3", yes=[(0.35, 500)], no=[(0.65, 500)]),
+        "S1": OrderBook("S1", yes=[(0.40, 500)], no=[(0.60, 500)]),
+        "S2": OrderBook("S2", yes=[(0.55, 500)], no=[(0.45, 500)]),  # sum 0.95 -> 5% edge
+    }
+    kc = FakeKalshi({"KXBTCD-X": btc, "KXSENRACE-X": race}, books)
+    arbs = await complete_set.scan_complete_sets(kc, series=[], total_stake=100)
+    events = {a.canonical_event.split(" —")[0] for a in arbs}
+    assert events == {"KXBTCD-X", "KXSENRACE-X"}      # the non-crypto race is reached too

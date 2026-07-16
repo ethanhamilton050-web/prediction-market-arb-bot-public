@@ -49,7 +49,7 @@ def test_run_backtest_gates_and_simulates():
     approved = {"kf-1": event_matcher.ApprovedPair(
         pair_id="kf-1", canonical_event="evt", platform_a="kalshi", platform_a_market_id="K1",
         platform_b="forecastex", platform_b_market_id="F1", approved_for_max_position=1000.0,
-        revalidate_after=None, raw={})}
+        revalidate_after=None)}
     report = backtest.run_backtest(rows, approved=approved)
     assert report["detected"] == 1
     assert report["validated"] == 1

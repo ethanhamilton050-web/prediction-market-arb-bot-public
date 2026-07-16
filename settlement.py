@@ -31,21 +31,47 @@ def _now() -> str:
 
 
 def leg_pnl(leg, won: bool) -> dict:
-    """Realized P&L for one settled leg (dollars). `leg` is a sqlite3.Row / dict."""
+    """Realized P&L for one settled leg, in INTEGER CENTS (with dollar views for display).
+
+    Money is carried as cents so the per-leg ledger rows sum exactly to the position total
+    (R18). A bought contract pays $1 (100c) per contract if its side wins, else $0; cost is
+    fill_price * fill_size. `leg` is a sqlite3.Row / dict.
+    """
     fill_price = leg["fill_price"]
     fill_size = leg["fill_size"] or 0.0
     if fill_price is None or fill_size <= 0:
-        return {"proceeds": 0.0, "cost_basis": 0.0, "gain_loss": 0.0}
-    cost_basis = fill_size * fill_price
-    proceeds = fill_size * (1.0 if won else 0.0)
-    return {"proceeds": proceeds, "cost_basis": cost_basis, "gain_loss": proceeds - cost_basis}
+        return {"proceeds": 0.0, "cost_basis": 0.0, "gain_loss": 0.0,
+                "proceeds_cents": 0, "cost_basis_cents": 0}
+    cost_basis_cents = round(fill_price * 100 * fill_size)
+    proceeds_cents = round(100 * fill_size) if won else 0
+    return {"proceeds": proceeds_cents / 100, "cost_basis": cost_basis_cents / 100,
+            "gain_loss": (proceeds_cents - cost_basis_cents) / 100,
+            "proceeds_cents": proceeds_cents, "cost_basis_cents": cost_basis_cents}
+
+
+def _leg_won(leg, winning_sides: dict[str, str]) -> bool:
+    """Did this leg win? `winning_sides` carries the REAL market resolution (call=yes /
+    put=no), keyed by the leg's market_id. A ForecastEx 'flip' leg (a 'Below X' pair, '@F'
+    in its market_id) records its side in the FLIPPED Yes/No frame, so the real resolution
+    must be inverted before comparing — otherwise a flipped leg that actually won is scored
+    as lost, corrupting realized P&L and the tax ledger (R14)."""
+    win_side = winning_sides.get(leg["market_id"])
+    if win_side is None:
+        return False
+    if leg["platform"] == "forecastex":
+        from forecastex_api import parse_fx_market_id
+        _sym, _strike, _month, flip = parse_fx_market_id(leg["market_id"])
+        if flip:
+            win_side = "no" if win_side == "yes" else "yes"
+    return win_side == leg["side"]
 
 
 async def settle_position(position_id: int, winning_sides: dict[str, str], *,
                           alert: bool = True) -> dict:
-    """Settle one position. `winning_sides` maps market_id -> 'yes'|'no' (the side
-    that resolved true). Writes a tax-ledger row per filled leg, updates the
-    position, and (optionally) fires [ARB SETTLED]. Returns a summary dict.
+    """Settle one position. `winning_sides` maps market_id -> 'yes'|'no', the side that
+    resolved true in the REAL market frame (for ForecastEx: call=yes, put=no — NOT the
+    flipped recorded frame; flip legs are inverted internally). Writes a tax-ledger row
+    per filled leg, updates the position, and (optionally) fires [ARB SETTLED].
     """
     pos = _get_position(position_id)
     if pos is None:
@@ -58,14 +84,13 @@ async def settle_position(position_id: int, winning_sides: dict[str, str], *,
         return {"settled": True, "position_id": position_id, "realized_pnl": 0.0,
                 "realized_edge": 0.0, "legs": 0, "note": "no filled legs"}
 
-    total_cost = total_proceeds = 0.0
+    total_cost_cents = total_proceeds_cents = 0
     disposed = _now()
     for leg in filled:
-        win_side = winning_sides.get(leg["market_id"])
-        won = win_side is not None and win_side == leg["side"]
+        won = _leg_won(leg, winning_sides)
         pnl = leg_pnl(leg, won)
-        total_cost += pnl["cost_basis"]
-        total_proceeds += pnl["proceeds"]
+        total_cost_cents += pnl["cost_basis_cents"]
+        total_proceeds_cents += pnl["proceeds_cents"]
         fp = leg["fill_price"]
         fs = leg["fill_size"] or 0.0
         price_txt = f"{fp:.3f}" if fp is not None else "n/a"
@@ -75,12 +100,14 @@ async def settle_position(position_id: int, winning_sides: dict[str, str], *,
             description=f"{pos['canonical_event']} — {leg['platform']}/{leg['side']} "
                         f"{fs:.0f}ct @ {price_txt} "
                         f"({'WON' if won else 'lost'})",
-            proceeds=pnl["proceeds"], cost_basis=pnl["cost_basis"],
+            proceeds_cents=pnl["proceeds_cents"], cost_basis_cents=pnl["cost_basis_cents"],
             acquired_at=leg["placed_at"], disposed_at=disposed,
         )
 
-    realized_pnl = total_proceeds - total_cost
-    realized_edge = realized_pnl / total_cost if total_cost > 0 else 0.0
+    # Position realized P&L is the SUM of the same integer cents written per leg, so the
+    # ledger always reconciles to it exactly (R18).
+    realized_pnl = (total_proceeds_cents - total_cost_cents) / 100
+    realized_edge = realized_pnl / (total_cost_cents / 100) if total_cost_cents > 0 else 0.0
     database.update_position(position_id, status="settled", realized_edge=realized_edge,
                             closed_at=disposed)
 
@@ -89,7 +116,7 @@ async def settle_position(position_id: int, winning_sides: dict[str, str], *,
 
     return {"settled": True, "position_id": position_id, "realized_pnl": realized_pnl,
             "realized_edge": realized_edge, "legs": len(filled),
-            "total_cost": total_cost, "total_proceeds": total_proceeds}
+            "total_cost": total_cost_cents / 100, "total_proceeds": total_proceeds_cents / 100}
 
 
 def _get_position(position_id: int):

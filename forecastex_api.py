@@ -43,6 +43,7 @@ like the other venues; place_order() intentionally raises until V1/V2 close.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 
 import config
@@ -341,7 +342,8 @@ class ForecastExClient:
                 try:
                     probe = Contract(symbol=p["symbol"], secType=p.get("sec_type", "IND"),
                                      exchange=FORECASTEX_EXCHANGE)
-                    details = await self._ib.reqContractDetailsAsync(probe)
+                    details = await asyncio.wait_for(
+                        self._ib.reqContractDetailsAsync(probe), timeout=self.timeout)
                 except Exception as e:  # noqa: BLE001 — missing longName isn't fatal
                     print(f"discover_symbols: longName for {p['symbol']} failed: "
                           f"{type(e).__name__}: {e}")
@@ -364,7 +366,13 @@ class ForecastExClient:
         from ib_async import Contract  # lazy
         assert self._ib is not None, "use ForecastExClient as an async context manager"
         probe = Contract(symbol=symbol, secType="OPT", exchange=FORECASTEX_EXCHANGE)
-        details = await self._ib.reqContractDetailsAsync(probe)
+        try:
+            details = await asyncio.wait_for(
+                self._ib.reqContractDetailsAsync(probe), timeout=self.timeout)
+        except TimeoutError:
+            print(f"list_strikes: reqContractDetails({symbol!r}) timed out after "
+                  f"{self.timeout}s; Gateway unresponsive, skipping")
+            return []
         strikes = set()
         for d in details or []:
             s = getattr(getattr(d, "contract", None), "strike", None)
@@ -389,7 +397,13 @@ class ForecastExClient:
         from ib_async import Contract  # lazy
         assert self._ib is not None, "use ForecastExClient as an async context manager"
         probe = Contract(symbol=symbol, secType="OPT", exchange=FORECASTEX_EXCHANGE)
-        details = await self._ib.reqContractDetailsAsync(probe)
+        try:
+            details = await asyncio.wait_for(
+                self._ib.reqContractDetailsAsync(probe), timeout=self.timeout)
+        except TimeoutError:
+            print(f"list_contracts_at_strike: reqContractDetails({symbol!r}) timed out "
+                  f"after {self.timeout}s; Gateway unresponsive, skipping")
+            return []
         out: list[dict] = []
         for d in details or []:
             c = getattr(d, "contract", None)
@@ -433,7 +447,14 @@ class ForecastExClient:
         details = self._details_cache.get(symbol)
         if details is None:
             probe = Contract(symbol=symbol, secType="OPT", exchange=FORECASTEX_EXCHANGE)
-            details = await self._ib.reqContractDetailsAsync(probe)
+            try:
+                details = await asyncio.wait_for(
+                    self._ib.reqContractDetailsAsync(probe), timeout=self.timeout)
+            except TimeoutError:
+                print(f"resolve_yes_no: reqContractDetails({symbol!r}) timed out after "
+                      f"{self.timeout}s; Gateway unresponsive, skipping (not cached, "
+                      f"will retry next call)")
+                return None, None
             self._details_cache[symbol] = details
         pair = (_pick_yes_no(details) if strike is None
                 else _pick_yes_no_for_strike(details, strike, month=month))
@@ -441,7 +462,8 @@ class ForecastExClient:
         return pair
 
     async def get_orderbook(self, symbol: str, strike: float | None = None,
-                            *, month: str | None = None, flip: bool = False) -> OrderBook:
+                            *, month: str | None = None, flip: bool = False,
+                            fresh: bool = False) -> OrderBook:
         """Best Yes/No ask for a ForecastEx event, normalized like the other venues.
 
         `strike` selects a specific ladder strike (for CPI/Fed thresholds); None takes
@@ -453,10 +475,14 @@ class ForecastExClient:
         the leg's market_id), so the two reads stay consistent. Returns empty ladders (not
         an error) when the legs can't be resolved or carry no live quote, so a partial
         venue or an unmatched strike/month never crashes a pass or fabricates a leg.
+
+        `fresh=True` bypasses the TTL quote cache (read AND write) — used by the verifier's
+        double-look so it re-confirms against a LIVE quote, not the cached read the detector
+        warmed earlier in the same pass (which would make the re-look rubber-stamp itself).
         """
         ttl = config.FORECASTEX_QUOTE_TTL_SEC
         key = (symbol, strike, month, flip)
-        if ttl > 0:
+        if ttl > 0 and not fresh:
             hit = self._quote_cache.get(key)
             if hit is not None and (time.monotonic() - hit[1]) < ttl:
                 return hit[0]
@@ -465,9 +491,15 @@ class ForecastExClient:
             return OrderBook(symbol, [], [])
         assert self._ib is not None
         wanted = [c for c in (yes_c, no_c) if c is not None]
-        tickers = await self._ib.reqTickersAsync(*wanted)  # snapshot quotes
+        try:
+            tickers = await asyncio.wait_for(
+                self._ib.reqTickersAsync(*wanted), timeout=self.timeout)  # snapshot quotes
+        except TimeoutError:
+            print(f"get_orderbook: reqTickers({symbol!r}) timed out after {self.timeout}s; "
+                  f"Gateway unresponsive, skipping")
+            return OrderBook(symbol, [], [])
         ob = self._book_from_tickers(symbol, tickers, yes_c, no_c, flip)
-        if ttl > 0:
+        if ttl > 0 and not fresh:
             self._quote_cache[key] = (ob, time.monotonic())
         return ob
 
@@ -502,8 +534,17 @@ class ForecastExClient:
                 if c is not None:
                     contracts_by_conid[getattr(c, "conId", id(c))] = c
 
-        tickers = (await self._ib.reqTickersAsync(*contracts_by_conid.values())
-                   if contracts_by_conid else [])
+        if contracts_by_conid:
+            try:
+                tickers = await asyncio.wait_for(
+                    self._ib.reqTickersAsync(*contracts_by_conid.values()),
+                    timeout=self.timeout)
+            except TimeoutError:
+                print(f"get_orderbooks: reqTickers timed out after {self.timeout}s "
+                      f"({len(contracts_by_conid)} contracts); Gateway unresponsive, skipping")
+                tickers = []
+        else:
+            tickers = []
         out: dict[tuple, OrderBook] = {}
         now = time.monotonic()
         for key, (yes_c, no_c) in resolved.items():
@@ -566,17 +607,41 @@ class ForecastExClient:
         import asyncio
         import time as _t
         deadline = _t.monotonic() + timeout
+        timed_out = False
         while not trade.isDone():
             if _t.monotonic() > deadline:
                 self._ib.cancelOrder(order)
+                timed_out = True
                 break
             await asyncio.sleep(0.1)
+
+        # cancelOrder is fire-and-forget: an EMULATED FOK can still fill in the cancel
+        # window, and reading orderStatus once immediately would misreport a late fill as
+        # zero. Wait a bounded extra window for the venue to ACK a terminal state before
+        # classifying (R13).
+        if timed_out:
+            grace = _t.monotonic() + 2.0
+            while not trade.isDone() and _t.monotonic() < grace:
+                await asyncio.sleep(0.1)
 
         st = trade.orderStatus
         status_raw = (st.status or "").lower()
         filled_qty = float(st.filled or 0.0)
-        if status_raw == "filled" or filled_qty >= int(count):
+        if filled_qty >= int(count):
             status = "filled"
+        elif filled_qty > 0:
+            # FOK may be EMULATED for FORECASTX OPT (hedge-bailout.md): a partial fill can
+            # rest, then the timeout cancelOrder above leaves us HOLDING `filled_qty`
+            # contracts. Report that as filled so the executor hedges/unwinds the real
+            # position instead of abandoning it as 'rejected' -> silent naked leg.
+            # ponytail: over-hedge ceiling — the other leg is still sized to its own
+            # contracts; size both legs to the realized min for exact partial hedging.
+            status = "partial"
+        elif timed_out and not trade.isDone():
+            # Cancel never confirmed terminal — we CANNOT assert zero exposure on a
+            # buy-only venue. Report 'unknown' so the executor escalates to manual review
+            # instead of treating it as a clean no-fill.
+            status = "unknown"
         elif status_raw in ("cancelled", "apicancelled", "inactive"):
             status = "cancelled"
         else:
@@ -584,7 +649,7 @@ class ForecastExClient:
         return {
             "order_id": str(getattr(order, "orderId", "") or ""),
             "status": status,
-            "filled": status == "filled",
+            "filled": filled_qty > 0,   # any contracts actually held == a (possibly partial) fill
             "fill_price": float(st.avgFillPrice) if st.avgFillPrice else None,
             "fill_size": filled_qty,
             "raw": {"ib_status": st.status, "filled": filled_qty, "remaining": st.remaining},

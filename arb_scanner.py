@@ -39,10 +39,7 @@ def _parse_iso(ts: str | None) -> datetime | None:
     if not ts:
         return None
     try:
-        s = ts.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
+        dt = datetime.fromisoformat(ts.strip())  # py3.11+ parses a trailing 'Z' natively
     except (ValueError, TypeError):
         return None
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
@@ -337,7 +334,8 @@ def _build_range_arb(snaps: list[dict], *, total_stake: float | None = None) -> 
         rarb = rr.build_replicated_arb(
             canonical_event=kalshi.get("canonical_event") or "(unlabeled)",
             kalshi_market_id=kalshi["market_id"], kalshi_yes_price=kalshi["best_price"],
-            ladder=ladder, bucket=bucket,
+            kalshi_size=kalshi.get("best_size"), ladder=ladder, bucket=bucket,
+            total_stake=total_stake,
         )
     except ValueError as e:  # ladder missing a complement strike -> never hedge partially
         print(f"range arb skipped ({kalshi.get('canonical_event')}): {e}")
@@ -362,7 +360,7 @@ def _build_range_arb(snaps: list[dict], *, total_stake: float | None = None) -> 
         cost_per_pair=rarb.cost,
         tax_bucket="single_bucket",
         total_stake=rarb.cost * rarb.contracts,
-        max_contracts=rarb.contracts,
+        max_contracts=rarb.max_contracts,
         meets_floor=rarb.net_edge >= config.min_edge_for("single_bucket", dte),
         platforms=tuple(sorted({s["platform"] for s in snaps})),
         days_to_expiry=dte,

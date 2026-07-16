@@ -58,7 +58,6 @@ class MathReport:
     implied_yes: float | None        # P(YES) from the YES leg's price (binary_pair only)
     implied_yes_from_no: float | None  # P(YES) implied by the NO leg (1 - p_no); binary only
     disagreement: float | None       # |implied_yes - implied_yes_from_no| == gross edge; binary only
-    min_leg_price: float | None
     min_depth: float | None
     checks: list[Check] = field(default_factory=list)
     # Multi-leg evidence (None for a binary_pair). A replicated range or a complete
@@ -152,7 +151,6 @@ def _evaluate_multi_leg(arb) -> MathReport:
     prices = [leg.price for leg in legs]
     set_cost = sum(prices)
     set_gross = 1.0 - set_cost
-    min_leg_price = min(prices) if prices else None
     reported_sizes = [leg.size for leg in legs if leg.size is not None and leg.size > 0.0]
     min_depth = min(reported_sizes) if reported_sizes else None
 
@@ -188,7 +186,7 @@ def _evaluate_multi_leg(arb) -> MathReport:
     ))
 
     ok = all(c.passed for c in checks)
-    return MathReport(ok, None, None, None, min_leg_price, min_depth, checks,
+    return MathReport(ok, None, None, None, min_depth, checks,
                       set_cost=set_cost, set_gross=set_gross, n_legs=len(legs))
 
 
@@ -203,7 +201,6 @@ def _evaluate_binary_pair(arb, yes_leg, no_leg) -> MathReport:
     implied_yes_from_no = 1.0 - no_leg.price
     disagreement = abs(implied_yes - implied_yes_from_no)
     leg_prices = [yes_leg.price, no_leg.price]
-    min_leg_price = min(leg_prices)
     sizes = [yes_leg.size, no_leg.size]
     # "Reported" depth = a leg that actually quotes a positive size. ForecastEx often
     # returns 0/None size (unknown, not zero), which must NOT be read as illiquid.
@@ -250,7 +247,7 @@ def _evaluate_binary_pair(arb, yes_leg, no_leg) -> MathReport:
 
     ok = all(c.passed for c in checks)
     return MathReport(ok, implied_yes, implied_yes_from_no, disagreement,
-                      min_leg_price, min_depth, checks)
+                      min_depth, checks)
 
 
 # --------------------------------------------------------------------------- #
@@ -280,11 +277,18 @@ async def _refetch_leg(leg, *, kalshi_client=None, forecastex_client=None,
             if forecastex_client is None:
                 return (None, None)
             sym, strike, month, flip = _split_fx_symbol(leg.market_id)
-            ob = await forecastex_client.get_orderbook(sym, strike=strike, month=month, flip=flip)
+            # fresh=True bypasses the TTL cache so the re-look is a genuine live re-confirm,
+            # not the detector's own cached quote from earlier in this pass (R1).
+            ob = await forecastex_client.get_orderbook(sym, strike=strike, month=month,
+                                                       flip=flip, fresh=True)
         elif leg.platform == "polymarket":
-            if polymarket_client is None:
-                return (None, None)
-            ob = await polymarket_client.get_orderbook(leg.market_id)
+            # polymarket_clob.PolymarketCLOB.get_orderbook needs the market's separate
+            # yes/no CLOB token ids; ArbLeg only carries a single market_id, so a
+            # polymarket leg can never actually be re-fetched here. Return missing
+            # explicitly (routes to UNAVAILABLE/REVIEW like a down venue) instead of
+            # calling the real client with the wrong signature and relying on the
+            # except below to swallow the resulting TypeError.
+            return (None, None)
         else:
             return (None, None)
     except Exception as e:  # noqa: BLE001 — a fetch error must not reject a real arb; it just can't confirm it
@@ -292,7 +296,11 @@ async def _refetch_leg(leg, *, kalshi_client=None, forecastex_client=None,
         return (None, None)
 
     best = ob.best_yes_ask() if leg.side == "yes" else ob.best_no_ask()
-    return best if best else (None, None)
+    # A non-positive ask is an empty/stale side or a phantom print, not a buyable price —
+    # route it to the UNAVAILABLE/missing path instead of confirming on a fake 0.0.
+    if not best or best[0] <= 0:
+        return (None, None)
+    return best
 
 
 async def double_look(arb, *, kalshi_client=None, forecastex_client=None,
@@ -303,10 +311,12 @@ async def double_look(arb, *, kalshi_client=None, forecastex_client=None,
                    polymarket_client=polymarket_client)
 
     fresh: dict[str, float | None] = {}
+    fresh_list: list[float | None] = []   # aligned to arb.legs — avoids dup-key collapse (R41)
     missing: list[str] = []
     for leg in arb.legs:
         price, _size = await _refetch_leg(leg, **clients)
         fresh[_leg_key(leg)] = price
+        fresh_list.append(price)
         if price is None:
             missing.append(_leg_key(leg))
 
@@ -324,7 +334,7 @@ async def double_look(arb, *, kalshi_client=None, forecastex_client=None,
             return RelookReport(UNAVAILABLE, None, None, fresh, detail="non-binary arb shape")
         fresh_cost = fresh[_leg_key(yes_leg)] + fresh[_leg_key(no_leg)]
     else:
-        fresh_cost = sum(fresh[_leg_key(leg)] for leg in arb.legs)
+        fresh_cost = sum(fresh_list)  # per-leg sum; immune to two legs sharing a key
     fresh_gross = 1.0 - fresh_cost
     drift = abs(fresh_gross - arb.gross_edge)
 
@@ -332,24 +342,29 @@ async def double_look(arb, *, kalshi_client=None, forecastex_client=None,
     # set cap for a multi-leg shape (an N-leg set's noise floor differs).
     cap = (config.ARB_MAX_PLAUSIBLE_EDGE if kind == "binary_pair"
            else config.ARB_MAX_PLAUSIBLE_EDGE_MULTILEG)
+    lo, hi = config.ARB_MIN_LEG_PRICE, config.ARB_MAX_LEG_PRICE
     still_real = fresh_gross > 0
     in_band = cap <= 0 or fresh_gross <= cap
-    # Only a WORSENING beyond tolerance breaks the double-look. An edge that held or
-    # got better (and is still in-band) is confirmed — don't discard a real arb just
-    # because it improved between the two reads. A wild jump ABOVE the cap is still
-    # rejected by in_band.
-    improved = fresh_gross >= arb.gross_edge
-    acceptable = improved or drift <= tol
+    # Re-apply the per-leg price band to the FRESH prices. The detection-time band check
+    # ran on the OLD prices; without this a leg that re-fetched to a ~0/~1 phantom (an ask
+    # that collapsed) would pass just because the SUMMED cost still looks plausible.
+    fresh_band_ok = all(lo <= p <= hi for p in fresh_list)
+    # Require the two reads to AGREE within tolerance in EITHER direction. A large
+    # favorable jump is the classic stale-leg signature (one leg's ask collapsed), so it
+    # no longer auto-confirms just because the edge "improved".
+    acceptable = drift <= tol
 
-    if still_real and in_band and acceptable:
+    if still_real and in_band and fresh_band_ok and acceptable:
         return RelookReport(HELD, fresh_gross, drift, fresh,
                             detail=f"edge held at {fresh_gross*100:.2f}% (drift {drift*100:.2f}%)")
     if not still_real:
         why = f"edge collapsed to {fresh_gross*100:.2f}% on re-fetch"
     elif not in_band:
         why = f"re-fetched edge {fresh_gross*100:.2f}% exceeds plausibility cap"
+    elif not fresh_band_ok:
+        why = f"a leg re-fetched outside the price band [{lo:.2f}, {hi:.2f}] (stale/phantom)"
     else:
-        why = (f"edge worsened: {arb.gross_edge*100:.2f}% then {fresh_gross*100:.2f}% "
+        why = (f"edge moved beyond tolerance: {arb.gross_edge*100:.2f}% -> {fresh_gross*100:.2f}% "
                f"(drift {drift*100:.2f}% > {tol*100:.2f}%)")
     return RelookReport(DISPROVED, fresh_gross, drift, fresh, detail=why)
 
@@ -423,7 +438,9 @@ async def verify_candidates(arbs: list, *, clients=None) -> list[Verification]:
             # Gateway offline) only makes ITS legs UNAVAILABLE, not the whole batch.
             if "kalshi" in needed and config.KALSHI_API_KEY_ID:
                 kc = await _open_client("kalshi")
-            if "polymarket" in needed and config.POLYMARKET_API_KEY_ID:
+            if "polymarket" in needed:
+                # No key gate: polymarket_clob.PolymarketCLOB is a public read client
+                # (no wallet, no API key) — see its module docstring.
                 pc = await _open_client("polymarket")
             if "forecastex" in needed and config.FORECASTEX_ENABLED:
                 fx = await _open_client("forecastex")
@@ -453,8 +470,8 @@ async def _open_client(platform: str):
             import kalshi_api
             return await kalshi_api.KalshiClient().__aenter__()
         if platform == "polymarket":
-            import polymarket_api
-            return await polymarket_api.PolymarketClient().__aenter__()
+            import polymarket_clob
+            return await polymarket_clob.PolymarketCLOB().__aenter__()
         if platform == "forecastex":
             import forecastex_api
             return await forecastex_api.ForecastExClient().__aenter__()

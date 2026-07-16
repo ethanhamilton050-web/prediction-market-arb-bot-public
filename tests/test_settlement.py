@@ -60,6 +60,35 @@ async def test_settle_position_handles_filled_leg_with_null_fill_price():
     assert out["realized_pnl"] == 55.0
 
 
+def test_leg_won_inverts_flipped_forecastex_leg():
+    # R14: a flip FX leg ('@F') records its side in the FLIPPED frame. winning_sides is the
+    # REAL resolution, so it must be inverted before comparing.
+    flip_no = {"platform": "forecastex", "market_id": "CPIY@3.0@0826@F", "side": "no"}
+    assert settlement._leg_won(flip_no, {"CPIY@3.0@0826@F": "yes"}) is True   # real yes -> flipped no wins
+    flip_yes = {"platform": "forecastex", "market_id": "CPIY@3.0@0826@F", "side": "yes"}
+    assert settlement._leg_won(flip_yes, {"CPIY@3.0@0826@F": "yes"}) is False
+    # Non-flip legs compare directly (no inversion).
+    assert settlement._leg_won({"platform": "kalshi", "market_id": "K1", "side": "yes"},
+                               {"K1": "yes"}) is True
+    assert settlement._leg_won({"platform": "forecastex", "market_id": "CPIY@3.0@0826", "side": "yes"},
+                               {"CPIY@3.0@0826": "yes"}) is True
+
+
+async def test_settle_ledger_reconciles_to_position_pnl_exactly():
+    # R18: the sum of per-leg ledger cents must equal the position realized P&L exactly,
+    # even with awkwardly-rounding prices.
+    database.init_db()
+    pid = database.insert_position(canonical_event="evt", tax_bucket="single_bucket", status="open")
+    database.insert_leg(position_id=pid, platform="kalshi", market_id="K1", side="yes",
+                        fill_price=0.575, fill_size=100, status="filled")
+    database.insert_leg(position_id=pid, platform="forecastex", market_id="F1", side="no",
+                        fill_price=0.445, fill_size=100, status="filled")
+    out = await settlement.settle_position(pid, {"K1": "yes", "F1": "yes"}, alert=False)
+    year = datetime.now(UTC).year
+    mine = [r for r in database.tax_rows_for_year(year) if r["position_id"] == pid]
+    assert round(out["realized_pnl"] * 100) == sum(r["gain_loss_cents"] for r in mine)
+
+
 async def test_settle_position_handles_no_filled_legs():
     database.init_db()
     pid = database.insert_position(canonical_event="empty", tax_bucket="single_bucket",

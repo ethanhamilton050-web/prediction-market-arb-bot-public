@@ -20,27 +20,16 @@ from contextlib import contextmanager
 
 from config import DATABASE_PATH
 
-PLATFORMS = ("kalshi", "polymarket", "sportsbook", "forecastex")
-TAX_BUCKETS = ("single_bucket", "cross_bucket")
-POSITION_STATUSES = ("open", "settled", "bailed_out", "unhedged")
-
-# Failure-mode catalogue from research/hedge-bailout.md (1-7).
+# Failure-mode catalogue from research/hedge-bailout.md. Only 1-4 are ever written by the
+# executor/settlement path; the speculative 5-7 rows were never set, so they're dropped.
 FAILURE_MODES = {
     1: "both_filled",
     2: "both_filled_slippage",
     3: "leg_a_rejected_clean_abort",
     4: "kalshi_filled_hedge_rejected",
-    5: "hedge_filled_kalshi_unfilled",
-    6: "geo_block_clean_abort",
-    7: "spec_change_suspended",
 }
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     type TEXT NOT NULL,
@@ -65,10 +54,6 @@ CREATE TABLE IF NOT EXISTS market_snapshots (
     fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_snap_market ON market_snapshots(platform, market_id, side);
-CREATE INDEX IF NOT EXISTS idx_snap_time ON market_snapshots(fetched_at);
-CREATE INDEX IF NOT EXISTS idx_snap_canon ON market_snapshots(canonical_event);
-
 -- Detected arbs (shape-only at detection; validated flag set after registry lookup).
 CREATE TABLE IF NOT EXISTS arbs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,13 +68,11 @@ CREATE TABLE IF NOT EXISTS arbs (
     detected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_arbs_pair ON arbs(pair_id);
-CREATE INDEX IF NOT EXISTS idx_arbs_time ON arbs(detected_at);
-
 -- Executed positions (one per arb attempt that placed at least one leg).
 CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     arb_id INTEGER,
+    arb_dedup_key TEXT,               -- leg-precise idempotency key; blocks duplicate open positions
     pair_id TEXT,
     canonical_event TEXT,
     tax_bucket TEXT NOT NULL DEFAULT 'single_bucket',
@@ -104,8 +87,6 @@ CREATE TABLE IF NOT EXISTS positions (
     closed_at TEXT,
     FOREIGN KEY (arb_id) REFERENCES arbs(id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_pos_status ON positions(status);
 
 -- Individual legs of a position (one per platform side).
 CREATE TABLE IF NOT EXISTS arb_legs (
@@ -126,8 +107,6 @@ CREATE TABLE IF NOT EXISTS arb_legs (
     FOREIGN KEY (position_id) REFERENCES positions(id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_legs_pos ON arb_legs(position_id);
-
 -- Per-trade tax ledger. Written by tax_ledger.py. tax_form is the IRS line target.
 CREATE TABLE IF NOT EXISTS tax_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,8 +126,6 @@ CREATE TABLE IF NOT EXISTS tax_ledger (
     FOREIGN KEY (position_id) REFERENCES positions(id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_tax_year ON tax_ledger(tax_year, tax_form);
-
 -- Spec-change watch: lets the bot freeze a pair (Playbook E / Phase F revalidation).
 CREATE TABLE IF NOT EXISTS spec_change_flags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,8 +136,6 @@ CREATE TABLE IF NOT EXISTS spec_change_flags (
     flagged_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     cleared_at TEXT
 );
-
-CREATE INDEX IF NOT EXISTS idx_spec_market ON spec_change_flags(market_id, cleared_at);
 
 -- Human-in-the-loop approval audit. One row per decision on a validated arb
 -- (manual click, autonomous auto-fire, rejection, timeout, or guardrail block).
@@ -178,7 +153,29 @@ CREATE TABLE IF NOT EXISTS approvals (
     detail TEXT,
     decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+"""
 
+# Indexes live separately and are created AFTER _migrate so an index can safely reference a
+# column the migration just backfilled onto an older DB (e.g. idx_pos_dedup -> arb_dedup_key).
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_snap_market ON market_snapshots(platform, market_id, side);
+CREATE INDEX IF NOT EXISTS idx_snap_time ON market_snapshots(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_snap_canon ON market_snapshots(canonical_event);
+CREATE INDEX IF NOT EXISTS idx_arbs_pair ON arbs(pair_id);
+CREATE INDEX IF NOT EXISTS idx_arbs_time ON arbs(detected_at);
+CREATE INDEX IF NOT EXISTS idx_pos_status ON positions(status);
+CREATE INDEX IF NOT EXISTS idx_pos_dedup ON positions(arb_dedup_key, status);
+-- Atomic idempotency guard (R52): open_position_exists() below is a SELECT-then-INSERT
+-- check with a race window — two concurrent execute_arb calls for the same arb (a stale
+-- Discord approval racing the autonomous scan loop) can both pass it before either
+-- inserts. This partial UNIQUE index makes the DB itself the source of truth: SQLite
+-- treats each NULL arb_dedup_key as distinct (never collides), so only two OPEN rows
+-- sharing the same real dedup key are rejected, as an IntegrityError on the INSERT.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pos_dedup_open_unique
+    ON positions(arb_dedup_key) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_legs_pos ON arb_legs(position_id);
+CREATE INDEX IF NOT EXISTS idx_tax_year ON tax_ledger(tax_year, tax_form);
+CREATE INDEX IF NOT EXISTS idx_spec_market ON spec_change_flags(market_id, cleared_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_time ON approvals(decided_at);
 """
 
@@ -186,51 +183,61 @@ CREATE INDEX IF NOT EXISTS idx_approvals_time ON approvals(decided_at);
 @contextmanager
 def connect():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DATABASE_PATH)
+    # The live loop, Flask dashboard, and discord_bot are separate PROCESSES writing this
+    # same file. Without WAL + a busy timeout a concurrent writer fails immediately with
+    # "database is locked" and the write (an approval row, a position right after a real
+    # order) is lost. WAL lets readers not block writers; busy_timeout gives writers a real
+    # wait window. rollback() keeps a crash mid-statement from leaving a half-applied write.
+    conn = sqlite3.connect(DATABASE_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
 def init_db() -> None:
+    # Tables first, then backfill columns on older DBs, THEN indexes — so an index can
+    # reference a column the migration just added (e.g. idx_pos_dedup -> arb_dedup_key)
+    # without failing 'no such column' on an upgraded DB (R42).
     with connect() as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        conn.executescript(INDEXES)
 
 
 def _migrate(conn) -> None:
-    """Idempotent column adds for DBs created before a schema change.
+    """Forward-only column backfill for DBs created before a schema change.
 
-    CREATE TABLE IF NOT EXISTS never alters an existing table, so a column added to
-    SCHEMA must also be ALTER-ed onto older databases. Each add is guarded by a
-    PRAGMA check so this is safe to run on every startup.
+    CREATE TABLE IF NOT EXISTS never alters an existing table, so any column added to SCHEMA
+    must also be ALTER-ed onto older databases. Rather than hand-list each add (which silently
+    breaks the next time a column is added to a table the list forgot — R42), build the
+    canonical schema in a throwaway in-memory DB, read every table's expected columns, and
+    ADD any the live DB is missing. Generic: the next added column is covered automatically.
+    Added columns are nullable backfills (ALTER ADD can't add NOT NULL without a default).
     """
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(market_snapshots)")}
-    if "expires_at" not in cols:
-        conn.execute("ALTER TABLE market_snapshots ADD COLUMN expires_at TEXT")
-    if "pair_kind" not in cols:
-        conn.execute("ALTER TABLE market_snapshots ADD COLUMN pair_kind TEXT")
-
-
-# ---- settings ----
-
-def get_setting(key: str, default: str | None = None) -> str | None:
-    with connect() as conn:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else default
-
-
-def set_setting(key: str, value: str) -> None:
-    with connect() as conn:
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+    ref = sqlite3.connect(":memory:")
+    try:
+        ref.executescript(SCHEMA)
+        tables = [r[0] for r in ref.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        for table in tables:
+            want = list(ref.execute(f"PRAGMA table_info({table})"))  # (cid, name, type, ...)
+            have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for col in want:
+                name, coltype = col[1], col[2] or ""
+                if name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+    finally:
+        ref.close()
 
 
 def log_alert(alert_type: str, title: str, body: str, status: str = "sent") -> None:
@@ -344,6 +351,58 @@ def insert_position(**fields) -> int:
     return _insert("positions", fields)
 
 
+def settled_loss_cents_since(cutoff_iso: str) -> int:
+    """Sum of per-position NET LOSSES (positive cents) from tax-ledger rows disposed at or
+    after `cutoff_iso` (UTC isoformat — all writers use datetime.now(UTC).isoformat()).
+    Gains never offset: this feeds the daily-loss kill switch, which accumulates only
+    losses (mirrors BotState.record_realized)."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT position_id, SUM(gain_loss_cents) AS gl FROM tax_ledger "
+            "WHERE disposed_at >= ? GROUP BY position_id", (cutoff_iso,)).fetchall()
+    return sum(-r["gl"] for r in rows if (r["gl"] or 0) < 0)
+
+
+def bailed_out_positions_since(cutoff_iso: str) -> int:
+    """Count of positions bailed out at/after `cutoff_iso`. Their unwind losses are returned
+    to the caller at bailout time but NOT persisted anywhere, so a restart cannot recover
+    them — callers must treat a rehydrated daily-loss figure as a LOWER BOUND when this is
+    nonzero, never as the full day's loss."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM positions WHERE status = 'bailed_out' AND closed_at >= ?",
+            (cutoff_iso,)).fetchone()
+    return int(row["n"] or 0)
+
+
+def positions_open_unfinalized() -> list[sqlite3.Row]:
+    """Positions left status='open' with NO failure_mode — inserted at execution start but
+    never finalized (a crash/kill between placing a leg and recording the terminal status).
+    The success path always sets failure_mode, so these are recovery candidates needing manual
+    reconciliation against the venues before trading resumes (R19/R26)."""
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM positions WHERE status = 'open' AND failure_mode IS NULL"
+        ).fetchall()
+
+
+def open_position_exists(arb_dedup_key: str | None) -> bool:
+    """True if an OPEN (in-flight or live) position already exists for this arb's dedup key.
+
+    Idempotency guard: stops the autonomous path from opening a duplicate position for the
+    same arb on an edge re-fire or after a restart (the in-memory AlertMemory dedup is
+    volatile and reset every scan-loop start).
+    """
+    if not arb_dedup_key:
+        return False
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM positions WHERE arb_dedup_key = ? AND status = 'open' LIMIT 1",
+            (arb_dedup_key,),
+        ).fetchone()
+    return row is not None
+
+
 def insert_leg(**fields) -> int:
     return _insert("arb_legs", fields)
 
@@ -404,16 +463,6 @@ def list_approvals(limit: int = 50) -> list[sqlite3.Row]:
 
 
 # ---- spec-change flags ----
-
-def flag_spec_change(*, platform: str, market_id: str, detail: str, pair_id: str | None = None) -> int:
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO spec_change_flags (pair_id, platform, market_id, detail) "
-            "VALUES (?, ?, ?, ?)",
-            (pair_id, platform, market_id, detail),
-        )
-        return cur.lastrowid
-
 
 def active_spec_flags(market_id: str) -> list[sqlite3.Row]:
     with connect() as conn:

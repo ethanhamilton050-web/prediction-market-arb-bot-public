@@ -37,10 +37,6 @@ def form_for_platform(platform: str) -> str:
     return PLATFORM_FORM.get(platform, FORM_8949)
 
 
-def _to_cents(dollars: float) -> int:
-    return round(dollars * 100)
-
-
 def record_leg(
     *,
     position_id: int | None,
@@ -48,15 +44,15 @@ def record_leg(
     platform: str,
     tax_bucket: str,
     description: str,
-    proceeds: float,
-    cost_basis: float,
+    proceeds_cents: int,
+    cost_basis_cents: int,
     acquired_at: str | None,
     disposed_at: str | None,
     tax_year: int | None = None,
 ) -> int:
-    """Write one settled leg to the tax ledger. proceeds/cost_basis in dollars."""
-    proceeds_c = _to_cents(proceeds)
-    cost_c = _to_cents(cost_basis)
+    """Write one settled leg to the tax ledger. Amounts are INTEGER CENTS (money is carried
+    as cents end-to-end so per-leg rows sum exactly to the position-level realized P&L — no
+    round-each-leg vs round-the-sum drift on an IRS document, R18)."""
     if tax_year is None and disposed_at:
         tax_year = _year_of(disposed_at)
     return database.insert_tax_row(
@@ -66,9 +62,9 @@ def record_leg(
         tax_bucket=tax_bucket,
         tax_form=form_for_platform(platform),
         description=description,
-        proceeds_cents=proceeds_c,
-        cost_basis_cents=cost_c,
-        gain_loss_cents=proceeds_c - cost_c,
+        proceeds_cents=proceeds_cents,
+        cost_basis_cents=cost_basis_cents,
+        gain_loss_cents=proceeds_cents - cost_basis_cents,
         acquired_at=acquired_at,
         disposed_at=disposed_at,
         tax_year=tax_year,
